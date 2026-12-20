@@ -13,6 +13,8 @@ from dotenv import load_dotenv
 from dates import extract_when, day_for_time, clean
 from icsfeed import make_ics
 import gsync
+import ideas
+import stt
 
 load_dotenv()
 
@@ -27,6 +29,10 @@ BASE_URL = os.getenv("BASE_URL", "https://deadline-buddy-one.vercel.app")
 OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID")
 # Where Google sends you back after you press Allow. Must match the Google Cloud settings exactly.
 OAUTH_REDIRECT = os.getenv("OAUTH_REDIRECT_URI", f"{BASE_URL}/oauth/callback")
+
+# The password the owner's laptop uses to collect voice ideas (GET/POST /ideas).
+IDEAS_TOKEN = os.getenv("IDEAS_TOKEN")
+MAX_VOICE_SECONDS = 600
 
 # Local testing: with DRY_RUN=1 we don't call Telegram at all. The calls we
 # *would* make are returned from /webhook so fake_telegram.py can print them.
@@ -72,7 +78,8 @@ def safe(text):
     """Hide secrets before anything gets printed to the logs."""
     text = str(text)
     for secret in (TOKEN, os.getenv("DATABASE_URL"), os.getenv("CRON_SECRET"), WEBHOOK_SECRET,
-                   os.getenv("GOOGLE_CLIENT_SECRET")):
+                   os.getenv("GOOGLE_CLIENT_SECRET"), IDEAS_TOKEN,
+                   *(os.getenv(env) for _, env, _ in stt.PROVIDERS)):
         if secret:
             text = text.replace(secret, "***")
     return text
@@ -120,6 +127,7 @@ def connect():
             cur.execute("CREATE TABLE IF NOT EXISTS google_accounts (chat_id BIGINT PRIMARY KEY, "
                         "refresh_token TEXT, access_token TEXT, access_expires TIMESTAMPTZ, calendar_id TEXT, "
                         "sync_token TEXT, oauth_state TEXT, oauth_state_at TIMESTAMPTZ)")
+            ideas.create_table(cur)
             conn.commit()
         except Exception:
             conn.close()
@@ -588,6 +596,28 @@ def handle_callback(cur, chat_id, data):
         return "This button is old. Send /list again 🙂", None, None, None
     task_id = int(task_id)
 
+    # Buttons under a voice idea. Here task_id is really the idea's id.
+    if action == "itask":
+        text = ideas.get(cur, chat_id, task_id)
+        if text is None:
+            return "That idea is already gone", None, None, None
+        # Speech to text ends sentences with a full stop. Task names don't need it.
+        result = add_task(cur, chat_id, text.rstrip(" ."))
+        if isinstance(result, str):
+            return "Couldn't make a task from that", None, None, result
+        ideas.delete(cur, chat_id, task_id)
+        return "Now a task ⏳", result[0], result[1], None
+    if action == "iedit":
+        instructions = ideas.start_edit(cur, chat_id, task_id)
+        if instructions is None:
+            return "That idea is already gone", None, None, None
+        return "Editing ✏️", None, None, instructions
+    if action == "idel":
+        text = ideas.delete(cur, chat_id, task_id)
+        if text is None:
+            return "Already deleted", None, None, None
+        return "Deleted 🗑", f"🗑 Deleted idea: {text}", None, None
+
     if action == "undo":
         # chat_id in the WHERE means you can only ever delete your own task.
         cur.execute("DELETE FROM tasks WHERE id = %s AND chat_id = %s RETURNING task, gcal_event_id", (task_id, chat_id))
@@ -644,8 +674,15 @@ def on_message(message):
     with connect() as conn:
         cur = conn.cursor()
         editing_id = save_user(cur, chat_id, first_name)
-        start_sync(cur, chat_id)
-        reply = handle_message(cur, chat_id, text, editing_id)
+        idea_id = ideas.take_editing(cur, chat_id)
+        is_button = text.startswith("/") or text in [BTN_LIST, BTN_ADD, BTN_CAL, BTN_HELP]
+        if idea_id is not None and editing_id is None and text == "/cancel":
+            reply = "Okay, nothing changed 👍"
+        elif idea_id is not None and editing_id is None and not is_button:
+            reply = ideas.edit(cur, chat_id, idea_id, text)
+        else:
+            start_sync(cur, chat_id)
+            reply = handle_message(cur, chat_id, text, editing_id)
         conn.commit()
     warn_if_sync_broke(chat_id)
 
@@ -661,6 +698,62 @@ def on_message(message):
         markup = MAIN_KEYBOARD
     tg("sendMessage", chat_id=chat_id, text=reply, reply_markup=markup,
        link_preview_options={"is_disabled": True})
+
+
+def download_voice(file_id):
+    """Get a voice note's audio from Telegram. Returns bytes, or None if it failed."""
+    r = tg("getFile", file_id=file_id)
+    if r is None or not r.ok:
+        return None
+    try:
+        path = r.json()["result"]["file_path"]
+        audio = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=20)
+        audio.raise_for_status()
+        return audio.content
+    except Exception as e:
+        # Not e itself: the link in it has the token.
+        print("Voice download failed:", type(e).__name__)
+        return None
+
+
+def on_voice(message):
+    """A voice note from the owner becomes an idea. The audio itself is never stored."""
+    chat_id = message["chat"]["id"]
+    message_id = message["message_id"]
+
+    def say(text, buttons=None):
+        markup = {"inline_keyboard": buttons} if buttons else MAIN_KEYBOARD
+        tg("sendMessage", chat_id=chat_id, text=text, reply_markup=markup, link_preview_options={"is_disabled": True})
+
+    if not is_owner(chat_id):
+        return say("I can't listen to voice notes yet 🙈 Please type your task, like: chem record friday")
+    if message["voice"].get("duration", 0) > MAX_VOICE_SECONDS:
+        return say("That's too long for me 😅 Please keep voice notes under 10 minutes.")
+
+    with connect() as conn:
+        if ideas.already_saved(conn.cursor(), chat_id, message_id):
+            return None
+
+    tg("sendChatAction", chat_id=chat_id, action="typing")
+    audio = download_voice(message["voice"]["file_id"])
+    if audio is None:
+        return say("I couldn't download that voice note 😵 Please send it again.")
+    try:
+        text, provider = stt.transcribe(audio)
+    except stt.NoProvider:
+        return say("I couldn't turn that into text right now 😵 Your voice note is still in this chat, so forward it to me later.")
+    print("Voice note turned into text by", provider)
+    if not text:
+        return say("I couldn't hear any words in that 🤔 Please try again.")
+    text = text[:3500]  # Telegram messages can't be longer than 4096
+
+    with connect() as conn:
+        cur = conn.cursor()
+        save_user(cur, chat_id, message.get("from", {}).get("first_name"))
+        idea_id = ideas.add(cur, chat_id, message_id, text)
+        conn.commit()
+    if idea_id is not None:
+        say(*ideas.view(idea_id, text))
 
 
 def on_callback(cq):
@@ -710,6 +803,8 @@ PRIVACY_PAGE = """<!doctype html>
 <li>A random secret for your private calendar link, if you ask for one.</li>
 <li>For the owner only: a Google sign-in token used to keep one calendar named
 "Deadline Buddy" in sync. The bot cannot see or change any other calendar.</li>
+<li>For the owner only: the text of voice notes. The audio is sent to a speech-to-text service
+(Groq, ElevenLabs or Deepgram) and is not stored by the bot.</li>
 </ul>
 <h2>What it does with it</h2>
 <p>Only shows your tasks back to you, sends your morning reminder, and builds your calendar.
@@ -744,6 +839,8 @@ def webhook():
             on_callback(update["callback_query"])
         elif "message" in update and "text" in update["message"]:
             on_message(update["message"])
+        elif "message" in update and "voice" in update["message"]:
+            on_voice(update["message"])
     except Exception:
         print("Error handling update:", safe(traceback.format_exc()))
         chat = (update.get("message") or {}).get("chat") or {}
@@ -831,6 +928,22 @@ def calendar_feed(token):
         mimetype="text/calendar",
         headers={"Cache-Control": "no-cache", "Content-Disposition": 'inline; filename="deadline-buddy.ics"'},
     )
+
+
+@app.route("/ideas", methods=["GET", "POST"])
+def ideas_for_laptop():
+    """GET: ideas the laptop hasn't written to Obsidian yet. POST: it has now written these."""
+    sent = request.headers.get("Authorization", "")
+    if not IDEAS_TOKEN or not OWNER_CHAT_ID or not hmac.compare_digest(sent.encode(), f"Bearer {IDEAS_TOKEN}".encode()):
+        return "Not allowed", 401
+    owner = int(OWNER_CHAT_ID)
+    with connect() as conn:
+        cur = conn.cursor()
+        if request.method == "GET":
+            return jsonify(ideas.waiting(cur, owner))
+        ideas.mark_synced(cur, owner, (request.get_json(silent=True) or {}).get("done", []))
+        conn.commit()
+    return "ok"
 
 
 @app.route("/cron/daily")

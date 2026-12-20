@@ -29,6 +29,9 @@ Open it in Telegram, then just type what you need to do.
   calendar come back into the bot. Timed tasks get a phone alert 30 minutes before. It
   uses the `calendar.app.created` scope, so the bot can't see or touch any other calendar.
   Owner commands: `/connect`, `/sync`, `/disconnect`.
+- **Voice ideas (owner only).** Send a voice note and it's saved as an idea, with buttons to make
+  it a task, edit or delete it. The owner's laptop collects ideas into Obsidian. Set `GROQ_API_KEY`
+  (and optionally `ELEVENLABS_API_KEY`, `DEEPGRAM_API_KEY` as backups) and `IDEAS_TOKEN`.
 - **Private.** Every query filters by your chat id, so you only ever see or change
   your own tasks.
 
@@ -49,6 +52,8 @@ Vercel cron (00:00 UTC) ──GET /cron/daily──▶ Vercel ──▶ Telegram
 | `dates.py` | Finds a date and time inside a sentence (`extract_when`) |
 | `icsfeed.py` | Builds the `.ics` calendar text (`make_ics`) |
 | `gsync.py` | Owner's two-way Google Calendar sync (OAuth sign-in, push, pull) |
+| `stt.py` | Speech to text, with backup providers |
+| `ideas.py` | Voice ideas: save, edit, delete, and hand over to the laptop |
 | `test_gsync.py` | Tests for the Google event conversion and sign-in link |
 | `test_dates.py` | 47 example sentences for the date and time finder |
 | `test_ics.py` | Checks the calendar feed is valid, using the `icalendar` package |
