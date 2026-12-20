@@ -15,7 +15,7 @@ def create_table(cur):
 
 def view(idea_id, text, title="📝 Idea saved:"):
     return f"{title}\n\n{text}", [[
-        {"text": "⏳ Make it a task", "callback_data": f"itask:{idea_id}"},
+        {"text": "⏳ Task", "callback_data": f"itask:{idea_id}"},
         {"text": "✏️ Edit", "callback_data": f"iedit:{idea_id}"},
         {"text": "🗑 Delete", "callback_data": f"idel:{idea_id}"},
     ]]
