@@ -9,13 +9,25 @@ import requests
 
 TIMEOUT = 25  # seconds per provider
 
+# Names and words the owner says often, so they're spelled right ("Claude Code", not "cloud code").
+# Keep it short: Whisper only reads about 224 tokens (roughly 150 words), and names that
+# sound like something else help most. Everyday words are already understood without it.
+WORDS = [
+    "Claude", "Claude Code", "Deadline Buddy", "Telegram", "Obsidian", "Linux", "CachyOS", "Hyprland",
+    "Caelestia", "Syncthing", "GitHub", "Vercel", "Groq", "API key", "Python", "C++", "DSA", "LangChain",
+    "VS Code", "MATLAB", "Coursera", "certificate", "assignment", "module test", "internals", "lab record",
+    "viva", "question bank", "hackathon", "reel", "Instagram", "YouTube Shorts", "content", "caption",
+    "thumbnail", "friend's birthday",
+]
+
 
 def groq(audio, key):
     r = requests.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers={"Authorization": f"Bearer {key}"},
         files={"file": ("voice.ogg", audio, "audio/ogg")},
-        data={"model": "whisper-large-v3", "language": "en", "temperature": "0"},
+        data={"model": "whisper-large-v3", "language": "en", "temperature": "0",
+              "prompt": "Notes about " + ", ".join(WORDS) + "."},
         timeout=TIMEOUT,
     )
     r.raise_for_status()
@@ -37,7 +49,7 @@ def elevenlabs(audio, key):
 def deepgram(audio, key):
     r = requests.post(
         "https://api.deepgram.com/v1/listen",
-        params={"model": "nova-3", "language": "en", "smart_format": "true"},
+        params={"model": "nova-3", "language": "en", "smart_format": "true", "keyterm": WORDS},
         headers={"Authorization": f"Token {key}", "Content-Type": "audio/ogg"},
         data=audio,
         timeout=TIMEOUT,
@@ -65,7 +77,9 @@ def transcribe(audio):
         if not key:
             continue
         try:
-            return " ".join(fn(audio, key).split()), name
+            text = " ".join(fn(audio, key).split())
+            # Silence can come back as just "." and that isn't an idea.
+            return (text if any(c.isalnum() for c in text) else ""), name
         except Exception as e:
             # Only the type and status: full error texts could contain private details.
             status = getattr(getattr(e, "response", None), "status_code", "")
