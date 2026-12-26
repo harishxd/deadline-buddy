@@ -1,0 +1,25 @@
+# Makes heads-ups arrive 30 minutes before a task, instead of up to 2 hours before.
+# Vercel's free plan only runs us hourly, so GitHub calls the bot more often.
+# Does nothing until the CRON_SECRET secret exists:  gh secret set CRON_SECRET
+name: Exact timer
+on:
+  schedule:
+    - cron: "7,22,37,52 0-18 * * *"  # 5:37 AM to midnight in India. The database sleeps at night.
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: exact-timer
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      URL: https://deadline-buddy-one.vercel.app/cron/tick?exact=1
+    steps:
+      - name: Call the bot, and once more at the right minute if something is coming up
+        run: |
+          if [ -z "$CRON_SECRET" ]; then echo "CRON_SECRET is not set, nothing to do"; exit 0; fi
+          call() { curl -fsS --max-time 60 -H "Authorization: Bearer $CRON_SECRET" "$URL"; }
+          wait=$(call | jq '.next_in // 99999')
+          if [ "$wait" -le 960 ]; then sleep "$wait"; call > /dev/null; fi

@@ -7,11 +7,14 @@ import requests
 import psycopg
 import dateparser
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from flask import Flask, request, g, jsonify, Response
 from dotenv import load_dotenv
 from dates import extract_when, day_for_time, clean
 from icsfeed import make_ics
+from asking import EXAM, find_question
+import repeat as rep
 import gsync
 import ideas
 import stt
@@ -33,6 +36,12 @@ OAUTH_REDIRECT = os.getenv("OAUTH_REDIRECT_URI", f"{BASE_URL}/oauth/callback")
 # The password the owner's laptop uses to collect voice ideas (GET/POST /ideas).
 IDEAS_TOKEN = os.getenv("IDEAS_TOKEN")
 MAX_VOICE_SECONDS = 600
+# Friends can send voice notes too, but with limits, because they use the owner's free speech-to-text key.
+FRIEND_VOICE_SECONDS = 60
+FRIEND_VOICES_PER_DAY = 20
+
+# Used to build share links (t.me/<username>?start=...).
+BOT_USERNAME = os.getenv("BOT_USERNAME", "techieharish_bot")
 
 # Local testing: with DRY_RUN=1 we don't call Telegram at all. The calls we
 # *would* make are returned from /webhook so fake_telegram.py can print them.
@@ -53,24 +62,33 @@ MAIN_KEYBOARD = {
     "is_persistent": True,
 }
 
-HELP_TEXT = (
-    "Hi! I'm Deadline Buddy ⏳\n\n"
-    "I remember your tasks so you don't have to.\n\n"
-    "Just type a task, like:\n"
+START_TEXT = (
+    "Hi{name}! I'm Deadline Buddy ⏳\n\n"
+    "Tell me what's coming up and I'll remind you. Just type it like you'd text a friend:\n\n"
     "• chem record friday\n"
-    "• physics test 25 oct\n"
-    "• submit lab tomorrow\n"
-    "• call mom friday 5pm\n\n"
-    "Buttons below:\n"
-    f"{BTN_LIST} – see your tasks, tap ✅ to finish one or ✏️ to change it\n\n"
-    "Commands also work:\n"
-    "/add <task> @ <date> – save a task\n"
-    "/list – see your tasks\n"
-    "/edit <number> – change a task\n"
-    "/done <number> – remove a task\n"
-    "/doneall – clear all tasks\n"
-    "/calendar – see your deadlines in Google Calendar\n\n"
-    "☀️ Every morning I'll remind you what's overdue, due today and due tomorrow."
+    "• physics test 25 oct 10am\n"
+    "• Riya bday 12 jan\n\n"
+    "Try one now 👇"
+)
+
+HELP_TEXT = (
+    "Just type. No commands needed 🙂\n\n"
+    "➕ Save something\n"
+    "chem record friday\n"
+    "call mom tomorrow 5pm\n"
+    "gym every monday\n"
+    "Riya bday 12 jan (comes back every year)\n"
+    "Or send a voice note 🎙\n\n"
+    "❓ Ask me\n"
+    "what's due this week?\n"
+    "when is chem test?\n"
+    "birthdays\n\n"
+    "✅ Finish something\n"
+    "Tap it in 📋 My tasks, or type: done chem record\n\n"
+    "🔔 /reminders – when I message you\n"
+    "📅 /calendar – see it all in Google Calendar\n"
+    "👥 Add me to your class group and use /add there\n"
+    "🗑 /deleteme – erase everything I know about you"
 )
 
 
@@ -127,6 +145,20 @@ def connect():
             cur.execute("CREATE TABLE IF NOT EXISTS google_accounts (chat_id BIGINT PRIMARY KEY, "
                         "refresh_token TEXT, access_token TEXT, access_expires TIMESTAMPTZ, calendar_id TEXT, "
                         "sync_token TEXT, oauth_state TEXT, oauth_state_at TIMESTAMPTZ)")
+            # Finished tasks keep their row (done_at is set), so a wrong tap can be undone.
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS done_at TIMESTAMPTZ")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now()")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS repeat TEXT")  # see repeat.py
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS alerted_for TIMESTAMP")  # the start time we already pinged about
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS share_token TEXT")
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_share_token_idx ON tasks (share_token)")
+            # Reminder settings. morning_hour NULL = no morning message.
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS morning_hour SMALLINT DEFAULT 5")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_morning DATE")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts BOOLEAN NOT NULL DEFAULT true")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_day DATE")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_count INTEGER NOT NULL DEFAULT 0")
+            cur.execute("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, at TIMESTAMPTZ NOT NULL)")
             ideas.create_table(cur)
             conn.commit()
         except Exception:
@@ -205,9 +237,9 @@ TASK_ORDER = "ORDER BY due NULLS LAST, due_time NULLS FIRST, id"
 
 
 def nice_date(d):
-    if d.year == india_today().year:
-        return d.strftime('%a, %d %b')
-    return d.strftime('%a, %d %b %Y')
+    text = f"{d:%a}, {d.day} {d:%b}"
+    # The year only matters when the date is far away.
+    return text if abs((d - india_today()).days) < 300 else f"{text} {d.year}"
 
 
 def nice_time(t):
@@ -219,6 +251,12 @@ def nice_when(due, due_time):
     if due_time:
         text += f", {nice_time(due_time)}"
     return text
+
+
+def in_days(due):
+    """" (in 5 days)" for dates in the next month, so you don't have to count."""
+    days = (due - india_today()).days
+    return f" (in {days} days)" if 2 <= days <= 30 else ""
 
 
 GREETINGS = {"hi", "hello", "hey", "yo", "hola", "namaste", "thanks", "thank you",
@@ -238,7 +276,8 @@ def is_greeting(text):
 
 
 def parse_task(text, now):
-    """Split one line into (task, due, due_time). Returns an error message (str) if it can't."""
+    """Split one line into (task, due, due_time, repeat). Returns an error message (str) if it can't."""
+    text, rule = rep.find_repeat(text)
     if " @" in text:
         # Old style: "task @ date". Everything after @ is the date.
         # (Needs a space before @, so emails like prof@college.edu are left alone.)
@@ -246,7 +285,7 @@ def parse_task(text, now):
         task = clean(task)
         _, due, due_time = extract_when(date_text, now)
         if due is None and due_time is None and date_text.strip():
-            # Our patterns didn't know it. Let dateparser have a go ("in 2 months" etc).
+            # Our patterns didn't know it. Let dateparser have a go.
             parsed = dateparser.parse(date_text, settings={"PREFER_DATES_FROM": "future", "DATE_ORDER": "DMY", "RELATIVE_BASE": now})
             if parsed is None:
                 return "I couldn't understand that date 🤔 Try: physics test 25 oct"
@@ -256,33 +295,53 @@ def parse_task(text, now):
 
     if not task:
         return "What's the task? Type it like this:\nchem record friday"
+    task = task[:500]
+    if rule and not due:
+        # "gym every monday 6am" typed on a Monday at noon starts next Monday.
+        start = now.date() if not due_time else day_for_time(due_time, now)
+        due = rep.first_date(rule, start)
     if due_time and not due:
         due = day_for_time(due_time, now)  # "call mom 5pm" = today (or tomorrow if 5pm passed)
-    return task, due, due_time
+    if due and not rule and rep.is_birthday(task):
+        rule = "year"  # birthdays come back every year without asking
+    return task, due, due_time, rep.finish(rule, due) if rule else None
 
 
-def insert_task(cur, chat_id, task, due, due_time):
+def insert_task(cur, chat_id, task, due, due_time, repeat=None):
     # RETURNING id gives us the new row's id, so the Undo button knows what to delete.
-    cur.execute("INSERT INTO tasks (chat_id, task, due, due_time) VALUES (%s, %s, %s, %s) RETURNING id",
-                (chat_id, task, due, due_time))
+    cur.execute("INSERT INTO tasks (chat_id, task, due, due_time, repeat) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (chat_id, task, due, due_time, repeat))
     task_id = cur.fetchone()[0]
     sync_task(cur, task_id)
     return task_id
 
 
-def add_task(cur, chat_id, text):
+def when_line(due, due_time, repeat):
+    if not due:
+        return ""
+    return f"\n📅 {nice_when(due, due_time)}{in_days(due)}" + (f"\n🔁 {rep.describe(repeat)}" if repeat else "")
+
+
+def add_task(cur, chat_id, text, title="Saved ✅"):
     """Save a task typed as normal text, e.g. "chem record friday"."""
     parsed = parse_task(text, india_now())
     if isinstance(parsed, str):
         return parsed  # an error message
-    task, due, due_time = parsed
-    task_id = insert_task(cur, chat_id, task, due, due_time)
+    return save_task(cur, chat_id, parsed, title)
 
-    reply = f"Saved ✅ {task}"
-    if due:
-        reply += f"\n📅 {nice_when(due, due_time)}"
-    return reply, [[{"text": "↩️ Undo", "callback_data": f"undo:{task_id}"},
-                    {"text": "✏️ Edit", "callback_data": f"edit:{task_id}"}]]
+
+def save_task(cur, chat_id, parsed, title="Saved ✅"):
+    task, due, due_time, repeat = parsed
+    cur.execute("SELECT id FROM tasks WHERE chat_id = %s AND lower(task) = lower(%s) AND due IS NOT DISTINCT FROM %s "
+                "AND due_time IS NOT DISTINCT FROM %s AND done_at IS NULL", (chat_id, task, due, due_time))
+    same = cur.fetchone()
+    if same:
+        return f"You already have this one 👍 {task}{when_line(due, due_time, repeat)}", [[
+            {"text": "✏️ Edit", "callback_data": f"edit:{same[0]}"}]]
+    task_id = insert_task(cur, chat_id, *parsed)
+    return f"{title} {task}{when_line(due, due_time, repeat)}", [[
+        {"text": "↩️ Undo", "callback_data": f"undo:{task_id}"},
+        {"text": "✏️ Edit", "callback_data": f"edit:{task_id}"}]]
 
 
 def add_tasks(cur, chat_id, text):
@@ -303,8 +362,8 @@ def add_tasks(cur, chat_id, text):
         return "I couldn't find any tasks in that 🤔"
 
     reply = f"Saved ✅ {len(saved)} tasks:\n"
-    for _, task, due, due_time in saved:
-        reply += f"\n• {task}" + (f" — 📅 {nice_when(due, due_time)}" if due else "")
+    for _, task, due, due_time, repeat in saved:
+        reply += f"\n• {task}" + (f" — 📅 {nice_when(due, due_time)}" if due else "") + (" 🔁" if repeat else "")
     if skipped:
         reply += "\n\nSkipped: " + ", ".join(skipped)
     if len(lines) > 20:
@@ -317,51 +376,103 @@ def add_tasks(cur, chat_id, text):
 
 def start_edit(cur, chat_id, task_id):
     """Remember which task this user is editing, and tell them what to send."""
-    cur.execute("SELECT task, due, due_time FROM tasks WHERE id = %s AND chat_id = %s", (task_id, chat_id))
+    cur.execute("SELECT task, due, due_time, repeat FROM tasks WHERE id = %s AND chat_id = %s AND done_at IS NULL", (task_id, chat_id))
     row = cur.fetchone()
     if row is None:
         return None
-    task, due, due_time = row
-    cur.execute("UPDATE users SET editing_task_id = %s WHERE chat_id = %s", (task_id, chat_id))
-    current = f"{task} — 📅 {nice_when(due, due_time)}" if due else task
+    task, due, due_time, repeat = row
+    cur.execute("UPDATE users SET editing_task_id = %s, editing_idea_id = NULL WHERE chat_id = %s", (task_id, chat_id))
+    current = f"{task}{when_line(due, due_time, repeat)}"
     return (
         f"✏️ Editing: {current}\n\n"
         "Send me the change:\n"
         "• a new day or time → monday 5pm\n"
         "• a new name → chem record part 2\n"
         "• both → chem record part 2 monday\n"
-        "• no date → remove the date\n\n"
+        "• every monday → make it repeat\n"
+        f"• {'no repeat → stop repeating' if repeat else 'no date → remove the date'}\n\n"
         "Or send /cancel to keep it as it is."
     )
 
 
 def edit_task(cur, chat_id, task_id, text):
     """Apply the user's change to the task they're editing."""
-    cur.execute("SELECT task, due, due_time FROM tasks WHERE id = %s AND chat_id = %s", (task_id, chat_id))
+    cur.execute("SELECT task, due, due_time, repeat FROM tasks WHERE id = %s AND chat_id = %s AND done_at IS NULL", (task_id, chat_id))
     row = cur.fetchone()
     if row is None:
         return "That task is already gone 🤔"
-    old_task, old_due, old_time = row
+    old_task, old_due, old_time, old_repeat = row
 
-    if text.lower().strip(" .!") == "no date":
-        task, due, due_time = old_task, None, None
+    command = text.lower().strip(" .!")
+    if command == "no date":
+        task, due, due_time, repeat = old_task, None, None, None
+    elif command in ("no repeat", "stop repeating", "don't repeat"):
+        task, due, due_time, repeat = old_task, old_due, old_time, None
     else:
         now = india_now()
+        text, rule = rep.find_repeat(text)
         task, due, due_time = extract_when(text, now)
-        if not task:
-            task = old_task  # they only sent a new day/time
-        if due is None and due_time is None:
+        new_date = due is not None
+        task = (task or old_task)[:500]  # they only sent a new day/time
+        if rule:
+            due = due or rep.first_date(rule, now.date())
+            due_time = due_time or old_time
+        elif due is None and due_time is None:
             due, due_time = old_due, old_time  # they only sent a new name
         elif due is None:
             due = old_due or day_for_time(due_time, now)  # only a new time: keep the day
+        if not rule:
+            # A birthday (new, or moved to another day) repeats on its new date.
+            rule = "year" if due and (rep.is_birthday(task) and (new_date or not old_due)
+                                      or new_date and (old_repeat or "").startswith("yearly")) else old_repeat
+        repeat = rep.finish(rule, due) if rule and due else None
 
-    cur.execute("UPDATE tasks SET task = %s, due = %s, due_time = %s WHERE id = %s AND chat_id = %s",
-                (task, due, due_time, task_id, chat_id))
+    cur.execute("UPDATE tasks SET task = %s, due = %s, due_time = %s, repeat = %s WHERE id = %s AND chat_id = %s",
+                (task, due, due_time, repeat, task_id, chat_id))
     sync_task(cur, task_id)
-    reply = f"Updated ✏️ {task}"
-    if due:
-        reply += f"\n📅 {nice_when(due, due_time)}"
-    return reply, [[{"text": "✏️ Edit again", "callback_data": f"edit:{task_id}"}]]
+    return f"Updated ✏️ {task}{when_line(due, due_time, repeat)}", [[{"text": "✏️ Edit again", "callback_data": f"edit:{task_id}"}]]
+
+
+def finish_task(cur, chat_id, task_id):
+    """Mark a task done. A repeating one moves to its next date instead.
+    Returns (task, next_due_or_None, undo_button) or None if it's already gone."""
+    cur.execute("SELECT task, due, repeat, gcal_event_id FROM tasks WHERE id = %s AND chat_id = %s AND done_at IS NULL",
+                (task_id, chat_id))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    task, due, repeat, event_id = row
+    undo = {"text": f"↩️ Undo: {short(task)}", "callback_data": f"undone:{task_id}:" + (f"{due:%Y%m%d}" if repeat else "0")}
+    if repeat:
+        next_due = rep.next_after(repeat, max(due, india_today()), due)
+        cur.execute("UPDATE tasks SET due = %s WHERE id = %s AND chat_id = %s", (next_due, task_id, chat_id))
+        sync_task(cur, task_id)
+        return task, next_due, undo
+    cur.execute("UPDATE tasks SET done_at = now(), gcal_event_id = NULL WHERE id = %s AND chat_id = %s", (task_id, chat_id))
+    sync_deleted(cur, [event_id])
+    return task, None, undo
+
+
+def unfinish_task(cur, chat_id, value):
+    """The Undo button after ✅. value = "57:0" or "57:20261026" (the old date of a repeating task)."""
+    task_id, _, old_due = value.partition(":")
+    if not task_id.isdigit() or not old_due.isdigit():
+        return None
+    if old_due == "0":
+        cur.execute("UPDATE tasks SET done_at = NULL WHERE id = %s AND chat_id = %s AND done_at IS NOT NULL RETURNING task",
+                    (task_id, chat_id))
+    else:
+        cur.execute("UPDATE tasks SET due = %s WHERE id = %s AND chat_id = %s AND done_at IS NULL AND repeat IS NOT NULL RETURNING task",
+                    (datetime.strptime(old_due, "%Y%m%d").date(), task_id, chat_id))
+    row = cur.fetchone()
+    if row:
+        sync_task(cur, int(task_id))
+    return row[0] if row else None
+
+
+def done_text(done):
+    task, next_due, _ = done
+    return f"✅ Done: {task}" + (f"\n🔁 Next: {nice_date(next_due)}" if next_due else "")
 
 
 def short(task, size=28):
@@ -369,47 +480,222 @@ def short(task, size=28):
     return task if len(task) <= size else task[:size - 1] + "…"
 
 
-def list_view(cur, chat_id):
-    """The task list text plus one ✅ button per task. Used by /list and after a ✅ tap."""
-    cur.execute(f"SELECT id, task, due, due_time FROM tasks WHERE chat_id = %s {TASK_ORDER}", (chat_id,))
+def open_tasks(cur, chat_id):
+    """All unfinished tasks in list order: (rows, how_many_are_shown). Row = (id, task, due, due_time, repeat).
+    Birthdays more than a month away go to the end and stay hidden, so they don't bury the real work.
+    "/done 3" and "/edit 3" use the same order."""
+    cur.execute(f"SELECT id, task, due, due_time, repeat FROM tasks WHERE chat_id = %s AND done_at IS NULL {TASK_ORDER}", (chat_id,))
     rows = cur.fetchall()
-    if not rows:
-        return "No tasks left 🎉\nJust type one, like: chem record friday", None
+    far = india_today() + timedelta(days=30)
+    hidden = [r for r in rows if r[2] and r[2] > far and rep.is_birthday(r[1])]
+    shown = [r for r in rows if r not in hidden]
+    return shown + hidden, len(shown)
 
-    today = india_today()
-    lines = ["📋 Your tasks:", ""]
-    buttons = []
-    for number, (task_id, task, due, due_time) in enumerate(rows, start=1):
+
+def group_name(due, today):
+    if due is None:
+        return "📝 No date"
+    if due < today:
+        return "⚠️ Overdue"
+    if due == today:
+        return "🔥 Today"
+    if due == today + timedelta(days=1):
+        return "⏰ Tomorrow"
+    return "📆 Next 7 days" if due <= today + timedelta(days=7) else "🗓 Later"
+
+
+def task_lines(numbered):
+    """[(number, row), ...] -> text lines, with a heading for each group."""
+    today, lines, group = india_today(), [], None
+    for number, (_, task, due, due_time, repeat) in numbered:
+        if group_name(due, today) != group:
+            group = group_name(due, today)
+            lines += ["", group]
         line = f"{number}. {task}"
-        if due:
-            line += f" — 📅 {nice_when(due, due_time)}"
-            if due < today:
-                line += " ⚠️"
-        lines.append(line)
-        if len(buttons) < 45:  # 2 buttons per row; Telegram allows 100 buttons per message
-            # The buttons carry the real database id, not the list number.
-            buttons.append([{"text": f"✅ {number}. {short(task)}", "callback_data": f"done:{task_id}"},
-                            {"text": "✏️", "callback_data": f"edit:{task_id}"}])
-    lines += ["", "Tap ✅ when you finish one, ✏️ to change it."]
-    return "\n".join(lines)[:4000], buttons  # Telegram's limit is 4096 characters
+        if due and today <= due <= today + timedelta(days=1):
+            line += f" · {nice_time(due_time)}" if due_time else ""  # the heading already says the day
+        elif due:
+            line += f" · {nice_when(due, due_time)}{in_days(due)}"
+        lines.append(line + (" 🔁" if repeat else ""))
+    return lines
+
+
+def fit(lines, footer=()):
+    """Join lines, dropping the last ones if they'd go over Telegram's 4096-character limit."""
+    footer = "\n".join(footer)
+    text = ""
+    for line in lines:
+        if len(text) + len(line) + len(footer) > 3900:
+            text += "\n…"
+            break
+        text += line + "\n"
+    return text.rstrip("\n") + ("\n\n" + footer if footer else "")
+
+
+def task_buttons(numbered):
+    """✅ buttons for what's due now (at most 5), and small number buttons for everything else."""
+    soon = india_today() + timedelta(days=1)
+    urgent = [(n, r) for n, r in numbered if r[2] and r[2] <= soon][:5]
+    buttons = [[{"text": f"✅ {short(r[1])}", "callback_data": f"done:{r[0]}"}] for _, r in urgent]
+    numbers = [{"text": str(n), "callback_data": f"open:{r[0]}"} for n, r in numbered[:60]]
+    width = 8 if len(numbers) > 20 else 5
+    return buttons + [numbers[i:i + width] for i in range(0, len(numbers), width)]
+
+
+def list_view(cur, chat_id, undo=None):
+    """The task list and its buttons. Used by /list and after a ✅ tap (undo = the button to take that back)."""
+    rows, shown = open_tasks(cur, chat_id)
+    if not rows:
+        return "Nothing left to do 🎉\nJust type a new one, like: chem record friday", [[undo]] if undo else None
+    numbered = list(enumerate(rows, start=1))
+    lines = ["📋 Your tasks"] + task_lines(numbered[:shown])
+    birthdays = rows[shown:]
+    buttons = task_buttons(numbered[:shown])
+    if birthdays:
+        _, name, due, _, _ = birthdays[0]
+        lines += ["", f"🎂 {len(birthdays)} more birthday{'s' if len(birthdays) > 1 else ''} saved. Next: {name}, {nice_date(due)}"]
+        buttons.append([{"text": "🎂 Birthdays", "callback_data": "bdays:0"}])
+    if undo:
+        buttons.append([undo])
+    return fit(lines, ["Tap a number to open a task."] if shown else ()), buttons
+
+
+def answer(cur, chat_id, question):
+    """Reply to "what's due this week?" or "when is chem test?". None = nothing found by a search."""
+    numbered = list(enumerate(open_tasks(cur, chat_id)[0], start=1))
+    if question[0] == "search":
+        words = [w for w in re.findall(r"\w+", re.sub(r"['\u2019]s\b", "", question[1].lower())) if len(w) > 1]
+        found = [(n, r) for n, r in numbered if words and all(w in r[1].lower() for w in words)]
+        if not found:
+            return None
+        title = "🔎 Found:"
+    else:
+        _, first, last, name, kind = question
+        if first is None and kind is None:
+            return list_view(cur, chat_id)
+        # "Today" and "this week" include what's overdue: that still has to be done.
+        found = [(n, r) for n, r in numbered if first is None or r[2] and (first <= r[2] <= last or first == india_today() > r[2])]
+        if kind == "birthday":
+            found = [(n, r) for n, r in found if rep.is_birthday(r[1])]
+        elif kind == "exam":
+            found = [(n, r) for n, r in found if EXAM.search(r[1])]
+        if not found:
+            return f"{name}: nothing 🎉" if first else f"{name}: none saved yet."
+        title = f"{'🎂' if kind == 'birthday' else '📋'} {name}"
+    return fit([title] + task_lines(found), ["Tap a number to open it."]), task_buttons(found)
+
+
+def task_card(cur, chat_id, task_id):
+    """One task with everything you can do to it. None if it's gone."""
+    cur.execute("SELECT task, due, due_time, repeat, share_token FROM tasks WHERE id = %s AND chat_id = %s AND done_at IS NULL",
+                (task_id, chat_id))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    task, due, due_time, repeat, token = row
+    if not token:
+        token = secrets.token_urlsafe(9)
+        cur.execute("UPDATE tasks SET share_token = %s WHERE id = %s", (token, task_id))
+    # Telegram's own "share" screen: you pick a friend or group, and they get a link that saves the task for them too.
+    share = "https://t.me/share/url?" + urlencode({
+        "url": f"https://t.me/{BOT_USERNAME}?start=s_{token}",
+        "text": f"⏳ {task}" + (f" – {nice_when(due, due_time)}" if due else "") + "\nTap the link to get reminded too."})
+    first = [{"text": "✅ Done", "callback_data": f"done:{task_id}"}, {"text": "✏️ Edit", "callback_data": f"edit:{task_id}"}]
+    if not (repeat or "").startswith("yearly"):
+        first.append({"text": "➡️ Tomorrow", "callback_data": f"tmrw:{task_id}"})
+    return task + when_line(due, due_time, repeat), [
+        first,
+        [{"text": "📤 Share", "url": share}, {"text": "🗑 Delete", "callback_data": f"del:{task_id}"},
+         {"text": "⬅️ Back", "callback_data": "back:0"}]]
+
+
+def move_to_tomorrow(cur, chat_id, task_id):
+    cur.execute("UPDATE tasks SET due = %s WHERE id = %s AND chat_id = %s AND done_at IS NULL RETURNING task",
+                (india_today() + timedelta(days=1), task_id, chat_id))
+    row = cur.fetchone()
+    if row:
+        sync_task(cur, task_id)
+    return row[0] if row else None
+
+
+def take_shared(cur, chat_id, token):
+    """Someone opened a share link: give them their own copy of the task."""
+    cur.execute("SELECT t.chat_id, t.task, t.due, t.due_time, t.repeat, u.first_name FROM tasks t "
+                "LEFT JOIN users u USING (chat_id) WHERE t.share_token = %s AND t.done_at IS NULL", (token,))
+    row = cur.fetchone()
+    if row is None:
+        return "That shared task isn't there anymore 🤔\n\n" + START_TEXT.format(name="")
+    owner, *task, name = row
+    if owner == chat_id:
+        return "That's your own task 🙂 Send the link to a friend and they'll get a copy."
+    return save_task(cur, chat_id, task, f"Saved ✅ (from {name or 'a friend'})")
 
 
 def reminder_view(rows, today):
     """Morning reminder text and buttons for one user's (id, task, due, due_time) rows."""
-    lines = ["Good morning! ☀️ Here's what's due:", ""]
-    buttons = []
+    lines, buttons = ["Good morning! ☀️ Here's what's due:", ""], []
     for task_id, task, due, due_time in rows:
-        if due < today:
-            label = "⚠️ Overdue"
-        elif due == today:
-            label = "🔥 Today"
-        else:
-            label = "⏰ Tomorrow"
+        label = group_name(due, today)
         if due_time:
             label += f" {nice_time(due_time)}"
         lines.append(f"{label}: {task}")
-        buttons.append([{"text": f"✅ {short(task)}", "callback_data": f"rdone:{task_id}"}])
-    return "\n".join(lines)[:4000], buttons[:50]
+        row = [{"text": f"✅ {short(task)}", "callback_data": f"rdone:{task_id}"}]
+        if due <= today and not rep.is_birthday(task):
+            row.append({"text": "➡️ Tomorrow", "callback_data": f"rtmrw:{task_id}"})
+        buttons.append(row)
+    return fit(lines), buttons[:45]
+
+
+def morning_rows(cur, chat_id, today):
+    cur.execute(f"SELECT id, task, due, due_time FROM tasks WHERE chat_id = %s AND done_at IS NULL AND due <= %s {TASK_ORDER}",
+                (chat_id, today + timedelta(days=1)))
+    return cur.fetchall()
+
+
+def reminder_again(cur, chat_id, undo=None):
+    """The morning message, redrawn after a button on it was tapped."""
+    rows = morning_rows(cur, chat_id, india_today())
+    text, buttons = reminder_view(rows, india_today()) if rows else ("All done for now 🎉 Nice work!", [])
+    return text, buttons + ([[undo]] if undo else [])
+
+
+def morning_extras(cur, chat_id, today):
+    """Extra lines: tests coming up in 3 or 7 days, and on Sundays the tasks that have no date."""
+    lines = []
+    cur.execute("SELECT task, due FROM tasks WHERE chat_id = %s AND done_at IS NULL AND due IN (%s, %s) ORDER BY due, id",
+                (chat_id, today + timedelta(days=3), today + timedelta(days=7)))
+    lines += [f"📚 In {(due - today).days} days: {task}" for task, due in cur.fetchall()
+              if EXAM.search(task) and not rep.is_birthday(task)]
+    if today.weekday() == 6:
+        cur.execute("SELECT task FROM tasks WHERE chat_id = %s AND done_at IS NULL AND due IS NULL ORDER BY id LIMIT 5", (chat_id,))
+        undated = [f"• {short(task, 60)}" for (task,) in cur.fetchall()]
+        if undated:
+            lines += ["", "📝 Still waiting, no date:"] + undated
+    return lines
+
+
+MORNING_HOURS = [5, 6, 7, 8, 9]
+
+
+def reminders_view(cur, chat_id):
+    cur.execute("SELECT morning_hour, alerts FROM users WHERE chat_id = %s", (chat_id,))
+    hour, alerts = cur.fetchone()
+    names = {h: "5:30" if h == 5 else f"{h} AM" for h in MORNING_HOURS}
+    text = (f"🔔 Reminders\n\n☀️ Morning message: {f'around {names[hour]}' + (' AM' if hour == 5 else '') if hour else 'off'}\n"
+            "What's overdue, due today and due tomorrow. No message if there's nothing.\n\n"
+            f"⏰ Heads-up before a task with a time: {'on' if alerts else 'off'}")
+    return text, [
+        [{"text": ("• " if h == hour else "") + names[h], "callback_data": f"morn:{h}"} for h in MORNING_HOURS],
+        [{"text": "Turn morning off" if hour else "Morning is off", "callback_data": "morn:0"},
+         {"text": f"Turn heads-up {'off' if alerts else 'on'}", "callback_data": f"alert:{0 if alerts else 1}"}]]
+
+
+def delete_everything(cur, chat_id):
+    if is_owner(chat_id):
+        disconnect(cur, chat_id)  # also tells Google to forget us
+    for table in ("tasks", "ideas", "google_accounts", "users"):
+        cur.execute(f"DELETE FROM {table} WHERE chat_id = %s", (chat_id,))
+    return "🗑 Everything is erased. If you ever want to come back, just send me a task."
 
 
 def calendar_message(cur, chat_id, reset):
@@ -431,7 +717,7 @@ def calendar_message(cur, chat_id, reset):
         "1. Open calendar.google.com\n"
         "2. On the left, next to \"Other calendars\", click +\n"
         "3. Choose \"From URL\", paste the link, click \"Add calendar\"\n\n"
-        "Tasks with a date show up as all-day events. Google only checks for "
+        "Tasks with a date show up there. Google only checks for "
         "changes every few hours, so new tasks can take a while to appear.\n\n"
         "🔒 Anyone with this link can see your tasks. If you shared it by "
         "mistake, send /calendar reset to get a new one."
@@ -480,7 +766,7 @@ def disconnect(cur, chat_id):
             "Google Calendar → Settings → Deadline Buddy → Remove calendar.")
 
 
-def handle_message(cur, chat_id, text, editing_id=None):
+def handle_message(cur, chat_id, text, editing_id=None, first_name=None):
     if editing_id is not None:
         # They tapped ✏️ before, so this message is the change. Editing ends either way.
         cur.execute("UPDATE users SET editing_task_id = NULL WHERE chat_id = %s", (chat_id,))
@@ -493,11 +779,26 @@ def handle_message(cur, chat_id, text, editing_id=None):
     if is_greeting(text):
         return "Hello buddy 👋 Just type a task, like: chem record friday"
 
-    elif text in ["/start", "/help", BTN_HELP]:
+    elif text == "/start":
+        return START_TEXT.format(name=f" {first_name}" if first_name else "")
+
+    elif text.startswith("/start s_"):
+        return take_shared(cur, chat_id, text[9:])
+
+    elif text in ["/help", BTN_HELP] or text.startswith("/start "):
         return HELP_TEXT
 
+    elif text == "/reminders":
+        return reminders_view(cur, chat_id)
+
+    elif text == "/deleteme":
+        return "⚠️ This erases all your tasks and settings, for good.\nSend /deleteme yes to confirm."
+
+    elif text == "/deleteme yes":
+        return delete_everything(cur, chat_id)
+
     elif text in ["/add", BTN_ADD]:
-        return "Just type your task and when it's due 👇\n\nchem record friday\nphysics test 25 oct\nsubmit lab tomorrow"
+        return "Just type your task and when it's due 👇\n\nchem record friday\nphysics test 25 oct 10am\ngym every monday"
 
     elif text.startswith("/add ") or text.startswith("/add\n"):
         return add_tasks(cur, chat_id, text[5:])
@@ -512,39 +813,36 @@ def handle_message(cur, chat_id, text, editing_id=None):
         return list_view(cur, chat_id)
 
     elif text == "/doneall":
-        cur.execute("SELECT COUNT(*) FROM tasks WHERE chat_id = %s", (chat_id,))
+        cur.execute("SELECT COUNT(*) FROM tasks WHERE chat_id = %s AND done_at IS NULL", (chat_id,))
         total = cur.fetchone()[0]
         if total == 0:
             return "You have no tasks to clear 😄"
         return f"⚠️ This will delete all {total} of your tasks.\nSend /doneall yes to confirm."
 
     elif text == "/doneall yes":
-        cur.execute("DELETE FROM tasks WHERE chat_id = %s RETURNING gcal_event_id", (chat_id,))
+        cur.execute("DELETE FROM tasks WHERE chat_id = %s AND done_at IS NULL RETURNING gcal_event_id", (chat_id,))
         deleted = cur.fetchall()
         sync_deleted(cur, [row[0] for row in deleted])
         return f"Cleared 🧹 {len(deleted)} tasks deleted."
 
     elif text == "/done":
-        return "What should I delete? Type it like this:\n/done 2"
+        return "Which one did you finish? Type it like this:\n/done 2"
 
     elif text.startswith("/done "):
-        num_text = text[6:]
-        cur.execute(f"SELECT id FROM tasks WHERE chat_id = %s {TASK_ORDER}", (chat_id,))
-        rows = cur.fetchall()
+        num_text = text[6:].strip()
+        rows, _ = open_tasks(cur, chat_id)
         if num_text.isdigit() and 1 <= int(num_text) <= len(rows):
             real_id = rows[int(num_text) - 1][0]
-            cur.execute("DELETE FROM tasks WHERE id = %s AND chat_id = %s RETURNING gcal_event_id", (real_id, chat_id))
-            sync_deleted(cur, [row[0] for row in cur.fetchall()])
-            return "Deleted 🗑️"
+            done = finish_task(cur, chat_id, real_id)
+            return done_text(done), [[done[2]]]
         return "No task with that number 🤔"
 
     elif text == "/edit":
-        return "Which one? Type it like this:\n/edit 2\n\nOr tap ✏️ next to a task in 📋 My tasks."
+        return "Which one? Type it like this:\n/edit 2\n\nOr open a task in 📋 My tasks and tap ✏️."
 
     elif text.startswith("/edit "):
-        num_text = text[6:]
-        cur.execute(f"SELECT id FROM tasks WHERE chat_id = %s {TASK_ORDER}", (chat_id,))
-        rows = cur.fetchall()
+        num_text = text[6:].strip()
+        rows, _ = open_tasks(cur, chat_id)
         if num_text.isdigit() and 1 <= int(num_text) <= len(rows):
             return start_edit(cur, chat_id, rows[int(num_text) - 1][0])
         return "No task with that number 🤔"
@@ -569,6 +867,26 @@ def handle_message(cur, chat_id, text, editing_id=None):
         return "I don't know that command 🤔 Tap ❓ Help to see what I can do."
 
     else:
+        question = find_question(text, india_today())
+        if question:
+            reply = answer(cur, chat_id, question)
+            if reply:
+                return reply
+            if text.lower().startswith("when"):
+                return f"I don't have anything saved about \"{question[1]}\" 🤔"
+            # "find charger" with nothing to find is probably a task.
+
+        # "done chem record" finishes that task, if exactly one matches.
+        m = re.match(r"(?:done|finished|completed)\s+(?:with\s+)?(.+)", text, re.IGNORECASE)
+        if m:
+            words = m[1].lower().strip(" .!").split()
+            matches = [r for r in open_tasks(cur, chat_id)[0] if all(w in r[1].lower() for w in words)]
+            if len(matches) == 1:
+                done = finish_task(cur, chat_id, matches[0][0])
+                return done_text(done), [[done[2]]]
+            if matches:
+                return "Which one? 👇", [[{"text": f"✅ {short(r[1])}", "callback_data": f"done:{r[0]}"}] for r in matches[:8]]
+
         # Anything else is a new task (or several, one per line).
         return add_tasks(cur, chat_id, text)
 
@@ -591,6 +909,13 @@ def handle_callback(cur, chat_id, data):
                 return "Already removed", None, None, None
             sync_deleted(cur, [row[0] for row in deleted])
             return "Undone ↩️", f"↩️ Removed {len(deleted)} tasks.", None, None
+
+    if action == "undone":
+        task = unfinish_task(cur, chat_id, task_id)
+        if task is None:
+            return "Too late to undo that", None, None, None
+        text, buttons = list_view(cur, chat_id)
+        return f"Back on your list: {short(task)}", text, buttons, None
 
     if not task_id.isdigit():
         return "This button is old. Send /list again 🙂", None, None, None
@@ -627,33 +952,60 @@ def handle_callback(cur, chat_id, data):
         sync_deleted(cur, [row[1]])
         return "Undone ↩️", f"↩️ Removed: {row[0]}", None, None
 
+    if action == "back":
+        text, buttons = list_view(cur, chat_id)
+        return None, text, buttons, None
+
+    if action == "bdays":
+        reply = answer(cur, chat_id, ("range", None, None, "Birthdays", "birthday"))
+        if isinstance(reply, str):
+            return reply, None, None, None
+        return None, reply[0], reply[1] + [[{"text": "⬅️ Back", "callback_data": "back:0"}]], None
+
+    if action == "open":
+        card = task_card(cur, chat_id, task_id)
+        if card is None:
+            return "That task is already gone", *list_view(cur, chat_id), None
+        return None, *card, None
+
+    if action == "del":
+        cur.execute("DELETE FROM tasks WHERE id = %s AND chat_id = %s RETURNING task, gcal_event_id", (task_id, chat_id))
+        row = cur.fetchone()
+        if row:
+            sync_deleted(cur, [row[1]])
+        return "Deleted 🗑" if row else "Already deleted", *list_view(cur, chat_id), None
+
+    if action in ("tmrw", "rtmrw", "atmrw"):
+        task = move_to_tomorrow(cur, chat_id, task_id)
+        popup = f"Moved to tomorrow ➡️ {short(task)}" if task else "That task is already gone"
+        if action == "atmrw":
+            return popup, f"➡️ Moved to tomorrow: {task}" if task else None, None, None
+        return popup, *(list_view(cur, chat_id) if action == "tmrw" else reminder_again(cur, chat_id)), None
+
+    if action in ("morn", "alert"):
+        if action == "morn":
+            # Changing the hour shouldn't make a second message today.
+            cur.execute("UPDATE users SET morning_hour = %s, last_morning = CASE WHEN morning_hour <= %s THEN %s ELSE last_morning END "
+                        "WHERE chat_id = %s", (task_id if task_id in MORNING_HOURS else None, india_now().hour, india_today(), chat_id))
+        else:
+            cur.execute("UPDATE users SET alerts = %s WHERE chat_id = %s", (task_id == 1, chat_id))
+        return "Saved ✅", *reminders_view(cur, chat_id), None
+
     if action == "edit":
         instructions = start_edit(cur, chat_id, task_id)
         if instructions is None:
             return "That task is already gone", None, None, None
         return "Editing ✏️", None, None, instructions
 
-    if action in ("done", "rdone"):
-        cur.execute("DELETE FROM tasks WHERE id = %s AND chat_id = %s RETURNING task, gcal_event_id", (task_id, chat_id))
-        row = cur.fetchone()
-        popup = f"Done ✅ {short(row[0])}" if row else "Already done"
-        if row:
-            sync_deleted(cur, [row[1]])
-
-        if action == "done":
-            # Tapped on the task list: show the list again, minus that task.
-            text, buttons = list_view(cur, chat_id)
-            return popup, text, buttons, None
-
-        # Tapped on the morning reminder: show the reminder again, minus that task.
-        today = india_today()
-        cur.execute(f"SELECT id, task, due, due_time FROM tasks WHERE chat_id = %s AND due <= %s {TASK_ORDER}",
-                    (chat_id, today + timedelta(days=1)))
-        rows = cur.fetchall()
-        if not rows:
-            return popup, "All done for now 🎉 Nice work!", None, None
-        text, buttons = reminder_view(rows, today)
-        return popup, text, buttons, None
+    if action in ("done", "rdone", "adone"):
+        done = finish_task(cur, chat_id, task_id)
+        popup = f"Done ✅ {short(done[0])}" if done else "Already done"
+        undo = done[2] if done else None
+        if action == "adone":  # tapped on a heads-up
+            return popup, done_text(done) if done else None, [[undo]] if done else None, None
+        # Tapped on the task list or the morning message: show it again, minus that task.
+        view = list_view if action == "done" else reminder_again
+        return popup, *view(cur, chat_id, undo), None
 
     return "This button is old. Send /list again 🙂", None, None, None
 
@@ -666,14 +1018,55 @@ def warn_if_sync_broke(chat_id):
            text="⚠️ Google Calendar sync stopped: Google no longer accepts the sign-in. Send /connect to turn it back on.")
 
 
+def is_private(chat):
+    return chat.get("type", "private") == "private"
+
+
+def display_name(chat, person):
+    """Who a chat belongs to: the person, or the group's name."""
+    return person.get("first_name") if is_private(chat) else chat.get("title")
+
+
+def group_text(message, text):
+    """In a group, only react to commands, mentions and replies to the bot. Returns the text for us, or None."""
+    mention = f"@{BOT_USERNAME}"
+    replied_to = (message.get("reply_to_message") or {}).get("from") or {}
+    if mention.lower() in text.lower():
+        text = re.sub(re.escape(mention), "", text, flags=re.IGNORECASE)  # "/add@techieharish_bot x" -> "/add x"
+        return re.sub(r"[ \t]+", " ", text).strip() or "/help"
+    if text.startswith("/") and "@" not in text.split()[0]:
+        return text
+    return text if replied_to.get("username") == BOT_USERNAME else None
+
+
+def send_reply(chat, reply):
+    """reply = "text" or ("text", inline_buttons)."""
+    text, buttons = reply if isinstance(reply, tuple) else (reply, None)
+    params = {"chat_id": chat["id"], "text": text, "link_preview_options": {"is_disabled": True}}
+    # A message can only carry one keyboard. If there are no inline buttons, send the main
+    # keyboard again so it's always there (not in groups, where it would bother everyone).
+    if buttons:
+        params["reply_markup"] = {"inline_keyboard": buttons}
+    elif is_private(chat):
+        params["reply_markup"] = MAIN_KEYBOARD
+    tg("sendMessage", **params)
+
+
 def on_message(message):
-    chat_id = message["chat"]["id"]
-    text = message["text"].strip()
-    first_name = message.get("from", {}).get("first_name")
+    chat = message["chat"]
+    chat_id = chat["id"]
+    text = (message.get("text") or message.get("caption") or "").strip()
+    name = display_name(chat, message.get("from", {}))
+    if not is_private(chat):
+        text = group_text(message, text)
+        if text is None:
+            return
+    if not text:
+        return send_reply(chat, "I can only read text and voice notes 🙈 Add a caption with the task, like: chem record friday")
 
     with connect() as conn:
         cur = conn.cursor()
-        editing_id = save_user(cur, chat_id, first_name)
+        editing_id = save_user(cur, chat_id, name)
         idea_id = ideas.take_editing(cur, chat_id)
         is_button = text.startswith("/") or text in [BTN_LIST, BTN_ADD, BTN_CAL, BTN_HELP]
         if idea_id is not None and editing_id is None and text == "/cancel":
@@ -682,22 +1075,10 @@ def on_message(message):
             reply = ideas.edit(cur, chat_id, idea_id, text)
         else:
             start_sync(cur, chat_id)
-            reply = handle_message(cur, chat_id, text, editing_id)
+            reply = handle_message(cur, chat_id, text, editing_id, name)
         conn.commit()
     warn_if_sync_broke(chat_id)
-
-    markup = None
-    if isinstance(reply, tuple):
-        reply, markup = reply
-
-    # A message can only carry one keyboard. If there are no inline buttons,
-    # send the main keyboard again so it's always there.
-    if markup:
-        markup = {"inline_keyboard": markup}
-    else:
-        markup = MAIN_KEYBOARD
-    tg("sendMessage", chat_id=chat_id, text=reply, reply_markup=markup,
-       link_preview_options={"is_disabled": True})
+    send_reply(chat, reply)
 
 
 def download_voice(file_id):
@@ -716,8 +1097,41 @@ def download_voice(file_id):
         return None
 
 
+def friend_voice(message, say):
+    """A voice note from anyone but the owner is treated as if they had typed it."""
+    chat_id = message["chat"]["id"]
+    name = message.get("from", {}).get("first_name")
+    if message["voice"].get("duration", 0) > FRIEND_VOICE_SECONDS:
+        return say("That's a bit long for me 😅 Please keep it under a minute, one task at a time.")
+    with connect() as conn:
+        cur = conn.cursor()
+        save_user(cur, chat_id, name)
+        cur.execute("UPDATE users SET voice_count = CASE WHEN voice_day = %s THEN voice_count + 1 ELSE 1 END, voice_day = %s "
+                    "WHERE chat_id = %s RETURNING voice_count", (india_today(), india_today(), chat_id))
+        used = cur.fetchone()[0]
+        conn.commit()
+    if used > FRIEND_VOICES_PER_DAY:
+        return say("That's all the voice notes I can do today 🙈 You can still type.")
+
+    tg("sendChatAction", chat_id=chat_id, action="typing")
+    audio = download_voice(message["voice"]["file_id"])
+    try:
+        text = stt.transcribe(audio, stt.STUDENT_WORDS)[0] if audio else ""
+    except stt.NoProvider:
+        text = ""
+    text = text.strip(" .")[:500]
+    if not text:
+        return say("I couldn't make out any words 🤔 Try again, or type it.")
+    with connect() as conn:
+        cur = conn.cursor()
+        reply = handle_message(cur, chat_id, text, save_user(cur, chat_id, name), name)
+        conn.commit()
+    reply, buttons = reply if isinstance(reply, tuple) else (reply, None)
+    say(f"🎙 \"{text}\"\n\n{reply}", buttons)
+
+
 def on_voice(message):
-    """A voice note from the owner becomes an idea. The audio itself is never stored."""
+    """A voice note becomes a task (or, for the owner, an idea). The audio itself is never stored."""
     chat_id = message["chat"]["id"]
     message_id = message["message_id"]
 
@@ -725,8 +1139,10 @@ def on_voice(message):
         markup = {"inline_keyboard": buttons} if buttons else MAIN_KEYBOARD
         tg("sendMessage", chat_id=chat_id, text=text, reply_markup=markup, link_preview_options={"is_disabled": True})
 
+    if not is_private(message["chat"]):
+        return None  # people talk to each other in groups, not to us
     if not is_owner(chat_id):
-        return say("I can't listen to voice notes yet 🙈 Please type your task, like: chem record friday")
+        return friend_voice(message, say)
     if message["voice"].get("duration", 0) > MAX_VOICE_SECONDS:
         return say("That's too long for me 😅 Please keep voice notes under 10 minutes.")
 
@@ -764,14 +1180,14 @@ def on_callback(cq):
 
     with connect() as conn:
         cur = conn.cursor()
-        save_user(cur, chat_id, cq["from"].get("first_name"))
+        save_user(cur, chat_id, display_name(message["chat"] if message else {}, cq["from"]))
         start_sync(cur, chat_id)
         popup, new_text, buttons, new_message = handle_callback(cur, chat_id, data)
         conn.commit()
     warn_if_sync_broke(chat_id)
 
     # Always answer, or the button shows a loading spinner for a long time.
-    tg("answerCallbackQuery", callback_query_id=cq["id"], text=popup)
+    tg("answerCallbackQuery", callback_query_id=cq["id"], **({"text": popup} if popup else {}))
 
     if new_text is not None and message:
         params = {"chat_id": chat_id, "message_id": message["message_id"], "text": new_text}
@@ -780,7 +1196,7 @@ def on_callback(cq):
         tg("editMessageText", **params)
 
     if new_message:
-        tg("sendMessage", chat_id=chat_id, text=new_message, reply_markup=MAIN_KEYBOARD)
+        send_reply(message["chat"] if message else {"id": chat_id}, new_message)
 
 
 @app.route("/")
@@ -803,15 +1219,17 @@ PRIVACY_PAGE = """<!doctype html>
 <li>A random secret for your private calendar link, if you ask for one.</li>
 <li>For the owner only: a Google sign-in token used to keep one calendar named
 "Deadline Buddy" in sync. The bot cannot see or change any other calendar.</li>
-<li>For the owner only: the text of voice notes. The audio is sent to a speech-to-text service
-(Groq, ElevenLabs or Deepgram) and is not stored by the bot.</li>
+<li>Voice notes: the audio is sent to a speech-to-text service (Groq, ElevenLabs or Deepgram) to turn it
+into words, and is not stored by the bot. Only the resulting text is saved, as a task or, for the owner, an idea.</li>
+<li>Finished tasks, for up to a year, so a wrong tap can be undone.</li>
 </ul>
 <h2>What it does with it</h2>
-<p>Only shows your tasks back to you, sends your morning reminder, and builds your calendar.
+<p>Only shows your tasks back to you, sends your reminders, and builds your calendar. A task is only shown to someone else if you share it,
+or if you add it in a group.
 Nothing is sold, shared, or used for ads.</p>
 <h2>Deleting your data</h2>
-<p>Send <code>/doneall yes</code> to delete all your tasks, or <code>/calendar reset</code> to turn off your
-calendar link. Google access can be removed at any time from your Google Account's
+<p>Send <code>/deleteme</code> to erase your tasks, history and settings. If you share a task, whoever opens the link
+gets their own copy, which only they can delete. Google access can be removed at any time from your Google Account's
 "Third-party connections" page.</p>
 </body></html>"""
 
@@ -837,10 +1255,11 @@ def webhook():
     try:
         if "callback_query" in update:
             on_callback(update["callback_query"])
-        elif "message" in update and "text" in update["message"]:
-            on_message(update["message"])
         elif "message" in update and "voice" in update["message"]:
             on_voice(update["message"])
+        elif "message" in update and any(kind in update["message"] for kind in
+                                         ("text", "caption", "photo", "document", "video", "audio", "sticker", "video_note")):
+            on_message(update["message"])
     except Exception:
         print("Error handling update:", safe(traceback.format_exc()))
         chat = (update.get("message") or {}).get("chat") or {}
@@ -920,7 +1339,7 @@ def calendar_feed(token):
         user = cur.fetchone()
         if user is None:
             return "Not found", 404
-        cur.execute(f"SELECT id, task, due, due_time FROM tasks WHERE chat_id = %s AND due IS NOT NULL {TASK_ORDER}", (user[0],))
+        cur.execute(f"SELECT id, task, due, due_time FROM tasks WHERE chat_id = %s AND due IS NOT NULL AND done_at IS NULL {TASK_ORDER}", (user[0],))
         rows = cur.fetchall()
 
     return Response(
@@ -946,35 +1365,104 @@ def ideas_for_laptop():
     return "ok"
 
 
-@app.route("/cron/daily")
-def daily_reminder():
-    secret = os.getenv("CRON_SECRET")
-    if not secret or request.headers.get("Authorization") != f"Bearer {secret}":
-        return "Not allowed", 401
+def morning_messages(cur, now):
+    """Morning messages for everyone whose chosen hour has come. Returns [(chat_id, text, buttons), ...]."""
+    today = now.date()
+    # Mark first, send later: if something crashes, a missed message is better than ten copies.
+    cur.execute("UPDATE users SET last_morning = %s WHERE morning_hour <= %s AND morning_hour > %s - 4 "
+                "AND (last_morning IS NULL OR last_morning < %s) RETURNING chat_id", (today, now.hour, now.hour, today))
+    messages = []
+    for (chat_id,) in cur.fetchall():
+        # Nobody needs to "finish" a birthday. Yesterday's move to next year by themselves.
+        cur.execute("SELECT id, task, due, repeat FROM tasks WHERE chat_id = %s AND done_at IS NULL AND due < %s AND repeat LIKE 'yearly%%'",
+                    (chat_id, today))
+        for task_id, task, due, repeat in cur.fetchall():
+            if rep.is_birthday(task):
+                cur.execute("UPDATE tasks SET due = %s WHERE id = %s", (rep.next_after(repeat, today - timedelta(days=1), due), task_id))
+                sync_task(cur, task_id)
+        rows, extras = morning_rows(cur, chat_id, today), morning_extras(cur, chat_id, today)
+        if rows:
+            text, buttons = reminder_view(rows, today)
+        elif extras:
+            text, buttons = "Good morning! ☀️ Nothing due today or tomorrow.", []
+        else:
+            continue
+        messages.append((chat_id, text + ("\n\n" + "\n".join(extras).strip() if extras else ""), buttons))
+    return messages
 
-    today = india_today()
+
+HEADS_UP = timedelta(minutes=30)
+
+
+def heads_ups(cur, now, exact):
+    """"Coming up at 5 PM" messages for tasks with a time. Returns (messages, seconds_until_the_next_one).
+
+    exact=True: something calls us every few minutes, so we can wait until 30 minutes before.
+    exact=False: we only run about once an hour (Vercel's free plan), at an unknown minute. So we send
+    anything that starts before the *end of the next hour*, because the next run could be too late."""
+    this_hour = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    horizon = (this_hour + timedelta(hours=2, minutes=10)).astimezone(now.tzinfo).replace(tzinfo=None)
+    zone, now = now.tzinfo, now.replace(tzinfo=None)
+    cur.execute("SELECT t.id, t.chat_id, t.task, t.due, t.due_time, t.created_at FROM tasks t JOIN users u USING (chat_id) "
+                "WHERE u.alerts AND t.done_at IS NULL AND t.due_time IS NOT NULL AND t.due BETWEEN %s AND %s "
+                "AND t.alerted_for IS DISTINCT FROM (t.due + t.due_time) ORDER BY t.due, t.due_time",
+                (now.date() - timedelta(days=1), now.date() + timedelta(days=1)))
+    messages, waits = [], []
+    for task_id, chat_id, task, due, due_time, created in cur.fetchall():
+        start = datetime.combine(due, due_time)
+        if start < now - timedelta(minutes=30):
+            continue  # too late to be useful; the morning message shows it as overdue
+        send_at = start - HEADS_UP
+        if created.astimezone(zone).replace(tzinfo=None) > send_at:
+            send_at = start  # saved less than 30 minutes before: ping when it starts
+        if exact and send_at > now + timedelta(seconds=45):
+            waits.append((send_at - now).total_seconds())
+            continue
+        if not exact and start > horizon:
+            continue
+        # Two runs at the same moment can't both win this update, so nobody is pinged twice.
+        cur.execute("UPDATE tasks SET alerted_for = %s WHERE id = %s AND alerted_for IS DISTINCT FROM %s RETURNING id", (start, task_id, start))
+        if cur.fetchone():
+            minutes = round((start - now).total_seconds() / 60)
+            soon = f" (in {minutes} min)" if 1 < minutes < 60 else ""
+            messages.append((chat_id, f"⏰ {nice_time(due_time)}{soon}: {task}", [[
+                {"text": "✅ Done", "callback_data": f"adone:{task_id}"},
+                {"text": "➡️ Tomorrow", "callback_data": f"atmrw:{task_id}"}]]))
+    return messages, min(waits, default=None)
+
+
+@app.route("/cron/tick")
+@app.route("/cron/daily")  # the old address
+def tick():
+    """Runs every hour (vercel.json), and every few minutes with ?exact=1 if the GitHub timer is set up."""
+    secret = os.getenv("CRON_SECRET")
+    if not secret or not hmac.compare_digest(request.headers.get("Authorization", "").encode(), f"Bearer {secret}".encode()):
+        return "Not allowed", 401
+    exact = request.args.get("exact") == "1"
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
 
     with connect() as conn:
         cur = conn.cursor()
+        if exact:
+            cur.execute("INSERT INTO bot_state VALUES ('exact_timer', now()) ON CONFLICT (key) DO UPDATE SET at = now()")
+        else:
+            cur.execute("DELETE FROM tasks WHERE done_at < now() - interval '1 year'")
+            # If the exact timer is alive, leave the precise pings to it.
+            cur.execute("SELECT 1 FROM bot_state WHERE key = 'exact_timer' AND at > now() - interval '40 minutes'")
+            exact = cur.fetchone() is not None
         if OWNER_CHAT_ID:
-            # Catch up with Google first (so the reminder is right), and retry anything that failed to push.
+            # Catch up with Google first (so reminders are right), and retry anything that failed to push.
             start_sync(cur, int(OWNER_CHAT_ID))
             if g.get("gacct"):
                 google_safely(cur, "catch-up push", gsync.push_unsynced, g.gacct)
             conn.commit()
-        cur.execute("SELECT chat_id, id, task, due, due_time FROM tasks WHERE due <= %s "
-                    "ORDER BY chat_id, due, due_time NULLS FIRST, id", (today + timedelta(days=1),))
-        rows = cur.fetchall()
+        messages = morning_messages(cur, now)
+        pings, next_in = heads_ups(cur, now, exact)
+        conn.commit()
 
-    # Group the rows by user: {chat_id: [(id, task, due, due_time), ...]}
-    per_user = {}
-    for chat_id, task_id, task, due, due_time in rows:
-        per_user.setdefault(chat_id, []).append((task_id, task, due, due_time))
-
-    for chat_id, user_rows in per_user.items():
-        text, buttons = reminder_view(user_rows, today)
-        tg("sendMessage", chat_id=chat_id, text=text, reply_markup={"inline_keyboard": buttons})
-
+    for chat_id, text, buttons in messages + pings:
+        tg("sendMessage", chat_id=chat_id, text=text, **({"reply_markup": {"inline_keyboard": buttons}} if buttons else {}))
     if DRY_RUN:
         return jsonify(g.get("sent", []))
-    return f"Sent {len(per_user)} reminders"
+    # The GitHub timer uses next_in to wake up at the right minute. No names or tasks here: its logs are public.
+    return jsonify(sent=len(messages) + len(pings), next_in=next_in and round(next_in))

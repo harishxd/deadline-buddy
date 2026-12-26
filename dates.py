@@ -27,6 +27,43 @@ NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "fiv
                 "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
 
 
+# --- Small spelling mistakes ---------------------------------------------
+
+# Only long names: short ones ("mon", "jun") are too close to normal words.
+LONG_NAMES = [w for w in list(MONTHS) + list(WEEKDAYS) + ["tomorrow", "today"] if len(w) >= 5]
+
+
+def _one_slip(wrong, right):
+    """True if `wrong` is `right` with one letter missing, doubled/added, or two neighbours swapped.
+    A *different* letter doesn't count, so "match 5" never becomes "march 5"."""
+    if len(wrong) == len(right):
+        diff = [i for i in range(len(right)) if wrong[i] != right[i]]
+        return len(diff) == 2 and diff[1] == diff[0] + 1 and wrong[diff[0]] == right[diff[1]] and wrong[diff[1]] == right[diff[0]]
+    if len(wrong) == len(right) + 1 and wrong != right + "s":  # "mondays" is not a mistake
+        return any(wrong[:i] + wrong[i + 1:] == right for i in range(len(wrong)))
+    if len(wrong) == len(right) - 1:
+        return any(right[:i] + right[i + 1:] == wrong for i in range(len(right)))
+    return False
+
+
+def fix_typos(text):
+    """"arpil 9th" -> "april 9th", "wendesday" -> "wednesday"."""
+    def fix(m):
+        word = m[0].lower()
+        if len(word) < 4 or word in MONTHS or word in WEEKDAYS or word in LONG_NAMES or word == "tody":
+            return m[0]
+        for name in LONG_NAMES:
+            # Same first letter keeps this careful ("unday" could be anything).
+            if word[0] == name[0] and _one_slip(word, name):
+                # A month needs a number next to it. "Arpil notes" may be about a person.
+                if name in MONTHS and not (re.search(r"\d(?:st|nd|rd|th)?\s*(?:of\s+)?$", text[:m.start()], re.I)
+                                           or re.match(r"\s*\d", text[m.end():])):
+                    continue
+                return name
+        return m[0]
+    return re.sub(r"[A-Za-z]+", fix, text)
+
+
 def _either(words):
     # Longest first, so "september" is tried before "sep".
     return "|".join(sorted(words, key=len, reverse=True))
@@ -99,6 +136,19 @@ def _in_days(m, today):
     return today + timedelta(days=n)
 
 
+def _in_months(m, today):
+    n = int(m["n"]) if m["n"].isdigit() else NUMBER_WORDS[m["n"]]
+    if n > 24:
+        return None
+    years, month = divmod(today.month - 1 + n, 12)
+    day = today.day
+    while True:  # 31 Jan + 1 month = 28 Feb
+        try:
+            return date(today.year + years, month + 1, day)
+        except ValueError:
+            day -= 1
+
+
 def _next_week(m, today):
     return today + timedelta(days=7)
 
@@ -125,6 +175,7 @@ PATTERNS = [
     (r"\b(?P<after>day\s+after\s+)?(?:tomorrow|tomorow|tommorow|tommorrow|tmrw|tmrow|tmr|2morrow|2moro)\b", _tomorrow),
     # in 3 days, after a week
     (r"\b(?:in|after|within)\s+(?P<n>\d{1,3}|" + _either(NUMBER_WORDS) + r")\s+(?P<unit>days?|weeks?)\b", _in_days),
+    (r"\b(?:in|after|within)\s+(?P<n>\d{1,2}|" + _either(NUMBER_WORDS) + r")\s+months?\b", _in_months),
     (r"\bnext\s+week\b", _next_week),
     # friday, this friday, next monday
     (r"\b(?:(?P<mod>this|next|coming|upcoming)\s+)?(?P<wd>" + LONG_WEEKDAYS + r")(?![a-z])", _weekday),
@@ -202,13 +253,52 @@ def extract_time(text):
     return text[:start] + " " + text[end:], t
 
 
+# "in 2 hours", "after 30 mins", "in half an hour"
+SOON = re.compile(r"\b(?:in|after)\s+(?:(?P<half>half\s+an\s+hour)|(?P<n>\d{1,3}|" + _either(NUMBER_WORDS) +
+                  r")\s*(?P<unit>minutes?|mins?|hours?|hrs?))\b", re.IGNORECASE)
+
+
+def extract_soon(text, now):
+    """"call mom in 2 hours" -> ("call mom", the date and time 2 hours from now), or (text, None)."""
+    m = SOON.search(text)
+    if not m:
+        return text, None
+    if m["half"]:
+        minutes = 30
+    else:
+        n = m["n"].lower()
+        minutes = int(n) if n.isdigit() else NUMBER_WORDS[n]
+        if m["unit"].lower().startswith("h"):
+            minutes *= 60
+    when = (now + timedelta(minutes=minutes)).replace(second=0, microsecond=0)
+    return text[:m.start()] + " " + text[m.end():], when
+
+
+# People type to a bot like they talk: "I have chemistry test tomorrow". The task is "chemistry test".
+FILLER = re.compile(r"^(?:(?:please|pls|plz|hey|also)\b[\s,]*|remind\s+me\s+(?:to|about|of|that)\s+|remind\s+me\s+"
+                    r"|(?:i|we)\s+(?:have|need|got)\s+to\s+|(?:i|we)\s+have\s+(?:an?\s+|my\s+)?|i['\u2019]?ve\s+got\s+(?:an?\s+|to\s+)?"
+                    r"|there\s+is\s+(?:an?\s+)?|there['\u2019]?s\s+(?:an?\s+)?|don['\u2019]?t\s+forget\s+(?:to\s+)?)", re.IGNORECASE)
+
+
+def strip_filler(task):
+    while True:
+        shorter = clean(FILLER.sub("", task, count=1))
+        if not shorter or shorter == task:
+            return task
+        task = shorter
+
+
 def extract_when(text, now):
     """Find a date AND a time. now = the current time in India (no timezone).
     Returns (task, due_date_or_None, time_or_None). A time with no date gives due None:
     the caller decides which day that means."""
+    text = fix_typos(text)
+    text, soon = extract_soon(text, now)
+    if soon:
+        return strip_filler(clean(text)), soon.date(), soon.time()
     text, due_time = extract_time(text)
     task, due = extract_date(text, now.date())
-    return task, due, due_time
+    return strip_filler(task), due, due_time
 
 
 def day_for_time(due_time, now):

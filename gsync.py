@@ -183,7 +183,7 @@ def event_when(event):
 
 def push_task(cur, acct, task_id):
     """Make Google match one task: create, update, or (if it lost its date) delete its event."""
-    cur.execute("SELECT task, due, due_time, gcal_event_id FROM tasks WHERE id = %s AND chat_id = %s",
+    cur.execute("SELECT task, due, due_time, gcal_event_id FROM tasks WHERE id = %s AND chat_id = %s AND done_at IS NULL",
                 (task_id, acct["chat_id"]))
     row = cur.fetchone()
     if row is None:
@@ -230,7 +230,7 @@ def delete_event(cur, acct, event_id):
 
 def push_unsynced(cur, acct, everything=False):
     """Push tasks that never made it to Google (or, with everything=True, all dated tasks)."""
-    sql = "SELECT id FROM tasks WHERE chat_id = %s AND due IS NOT NULL"
+    sql = "SELECT id FROM tasks WHERE chat_id = %s AND due IS NOT NULL AND done_at IS NULL"
     if not everything:
         sql += " AND gcal_event_id IS NULL"
     cur.execute(sql, (acct["chat_id"],))
@@ -275,13 +275,14 @@ def pull(cur, acct):
 def apply_event(cur, acct, event):
     """One event that changed in Google -> the matching change to the owner's tasks."""
     chat_id, event_id = acct["chat_id"], event["id"]
-    cur.execute("SELECT id, task, due, due_time FROM tasks WHERE chat_id = %s AND gcal_event_id = %s",
+    cur.execute("SELECT id, task, due, due_time FROM tasks WHERE chat_id = %s AND gcal_event_id = %s AND done_at IS NULL",
                 (chat_id, event_id))
     row = cur.fetchone()
 
     if event.get("status") == "cancelled":
         if row:
-            cur.execute("DELETE FROM tasks WHERE id = %s", (row[0],))  # deleted in Google = done
+            # Deleted in Google = done. (A repeating task ends completely.)
+            cur.execute("UPDATE tasks SET done_at = now(), gcal_event_id = NULL WHERE id = %s", (row[0],))
         return
     if event.get("recurrence") or event.get("recurringEventId"):
         return  # repeating events aren't tasks

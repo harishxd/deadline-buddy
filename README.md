@@ -5,65 +5,67 @@ Open it in Telegram, then just type what you need to do.
 
 ## What it does
 
-- **Type a task in plain English.** `chem record friday`, `physics test 25 oct`,
-  `submit lab tomorrow`, `pay fees next monday`. The bot finds the date, removes it
-  from the task name, and saves it. Normal numbers like `chapter 5 notes` or `lab 3`
-  are left alone.
-- **Times too.** `call mom friday 5pm`, `viva 9:30 am on 3rd nov`, `lunch at noon`.
-  A time with no day means today (or tomorrow if that time already passed).
-- **Undo and Edit.** Every "Saved ✅" reply has ↩️ Undo and ✏️ Edit buttons. To edit,
-  send a new day/time (`monday 5pm`), a new name, both, or `no date`.
-- **Buttons, no commands needed.** A keyboard under the typing box:
-  📋 My tasks · ➕ Add · ❓ Help
-- **Tap to finish.** The task list has a ✅ button per task (and ✏️ to change it).
-  Tapping ✅ deletes the task and updates the list in place.
-- **Morning reminder.** Every day at 5:30 AM IST the bot sends what's overdue, due
-  today and due tomorrow, with ✅ buttons.
-- **Google Calendar.** `/calendar` gives you a private link. Add it in Google
-  Calendar (Other calendars → + → From URL) and tasks **with a date** show up (all-day,
-  or at their time). Tasks without a date stay in the bot only. `/calendar reset`
-  makes a new link if you leaked the old one.
-- **Two-way Google sync (owner only).** The owner can `/connect` their Google account.
-  The bot then keeps its own "Deadline Buddy" calendar in sync both ways: changes in the
-  bot show up in Google right away, and events moved, renamed, deleted or added in that
-  calendar come back into the bot. Timed tasks get a phone alert 30 minutes before. It
-  uses the `calendar.app.created` scope, so the bot can't see or touch any other calendar.
-  Owner commands: `/connect`, `/sync`, `/disconnect`.
-- **Voice ideas (owner only).** Send a voice note and it's saved as an idea, with buttons to make
-  it a task, edit or delete it. The owner's laptop collects ideas into Obsidian. Set `GROQ_API_KEY`
-  (and optionally `ELEVENLABS_API_KEY`, `DEEPGRAM_API_KEY` as backups) and `IDEAS_TOKEN`.
-- **Private.** Every query filters by your chat id, so you only ever see or change
-  your own tasks.
+You only ever type to it. There is nothing to sign up for or connect.
 
-Backup commands: `/add <task> @ <date>`, `/list`, `/edit <n>`, `/cancel`, `/done <n>`,
-`/doneall`, `/calendar`, `/calendar reset`, `/help`.
+- **Save something in plain English.** `chem record friday`, `call mom tomorrow 5pm`,
+  `check oven in 30 mins`, `I have chemistry test tomorrow`. The bot finds the date and time and
+  removes them from the name. Small typos are fine (`arpil 9th`, `wendesday`), and normal numbers
+  like `chapter 5 notes` are left alone. Several lines = several tasks.
+- **Voice notes and photo captions** work too.
+- **Repeats.** `gym every mon wed fri`, `pay rent every 5th`, `haircut every 3 weeks`. Finishing one
+  moves it to its next date. **Birthdays** repeat every year on their own, and ones more than a
+  month away stay out of the main list.
+- **Ask it.** `what's due this week?`, `any tests next week?`, `when is chem test?`, `birthdays`.
+- **Finish it.** Tap ✅, or type `done chem record`. Every finish and save has ↩️ Undo.
+- **A tidy list.** 📋 My tasks is grouped (overdue, today, tomorrow, next 7 days, later). Tap a number to
+  open a task: ✅ Done, ✏️ Edit, ➡️ Tomorrow, 📤 Share, 🗑 Delete.
+- **Share a task.** 📤 sends a link; whoever opens it gets their own copy and their own reminders.
+- **Class groups.** Add the bot to a group and use `/add lab record friday` and `/list` there. The group
+  gets one shared list. The bot ignores normal chat.
+- **Reminders.** A morning message (5:30 AM IST by default) with what's overdue, due today and due
+  tomorrow, tests that are 3 or 7 days away, and on Sundays the tasks with no date. Tasks with a time also
+  get a heads-up before they start. Change or stop both with `/reminders`.
+- **Google Calendar.** `/calendar` gives you a private link to subscribe to.
+- **Private.** Every query filters by your chat id. `/deleteme` erases everything.
+
+Owner only: two-way Google Calendar sync (`/connect`, `/sync`, `/disconnect`), and voice notes are saved as
+ideas that the owner's laptop collects into Obsidian. The sync uses the `calendar.app.created` scope, so the
+bot can't see any other calendar.
+
+Other commands: `/add`, `/list`, `/edit <n>`, `/done <n>`, `/doneall`, `/calendar reset`, `/cancel`, `/help`.
 
 ## How it works
 
 ```
 Telegram ──webhook──▶ Vercel (Flask, app.py) ──▶ Neon Postgres
 Google Calendar ──GET /cal/<token>.ics──▶ Vercel
-Vercel cron (00:00 UTC) ──GET /cron/daily──▶ Vercel ──▶ Telegram
+Vercel cron (every hour) ──GET /cron/tick──▶ Vercel ──▶ Telegram
 ```
 
 | File | What's in it |
 |---|---|
-| `app.py` | The Flask app: webhook, buttons, commands, calendar feed, morning cron |
+| `app.py` | The Flask app: webhook, buttons, commands, calendar feed, reminders |
 | `dates.py` | Finds a date and time inside a sentence (`extract_when`) |
+| `repeat.py` | Repeating tasks and birthdays: finds "every monday", works out the next date |
+| `asking.py` | Tells a question ("what's due tomorrow?") apart from a new task |
 | `icsfeed.py` | Builds the `.ics` calendar text (`make_ics`) |
 | `gsync.py` | Owner's two-way Google Calendar sync (OAuth sign-in, push, pull) |
 | `stt.py` | Speech to text, with backup providers |
 | `ideas.py` | Voice ideas: save, edit, delete, and hand over to the laptop |
 | `test_gsync.py` | Tests for the Google event conversion and sign-in link |
-| `test_dates.py` | 47 example sentences for the date and time finder |
+| `test_dates.py` | Example sentences for the date and time finder |
+| `test_understanding.py` | Tests for typos, repeats, birthdays and questions |
+| `test_bot.py` | Talks to the whole bot like Telegram does, on a throwaway database |
 | `test_ics.py` | Checks the calendar feed is valid, using the `icalendar` package |
 | `fake_telegram.py` | Pretends to be Telegram for local testing |
-| `vercel.json` | The daily cron job |
+| `vercel.json` | The hourly cron jobs (the free plan allows each job once a day, so there are 24) |
+| `.github/workflows/exact-timer.yml` | Optional: precise heads-ups, see below |
 
 Database tables:
 
-- `tasks(id, chat_id, task, due, due_time, gcal_event_id)`
-- `users(chat_id, first_name, created_at, cal_token, editing_task_id)`
+- `tasks(id, chat_id, task, due, due_time, repeat, done_at, created_at, alerted_for, share_token, gcal_event_id)`
+- `users(chat_id, first_name, created_at, cal_token, editing_task_id, morning_hour, last_morning, alerts, voice_day, voice_count)`
+- `bot_state(key, at)`: when the exact timer last called
 - `google_accounts(chat_id, refresh_token, access_token, access_expires, calendar_id, sync_token, oauth_state, oauth_state_at)`
 
 Tables are created automatically (`CREATE TABLE IF NOT EXISTS`) the first time the
@@ -90,6 +92,19 @@ python fake_telegram.py --tap done:12
 
 The local bot uses the real database, but `fake_telegram.py` uses a fake chat id
 (999000001), so your tests never mix with real users' tasks.
+
+To run every test, including the ones that need a database (use an empty one, it gets wiped):
+
+```
+TEST_DATABASE_URL=postgresql://... python -m pytest
+```
+
+## Precise heads-ups (optional)
+
+Vercel's free plan runs the bot about once an hour, so a heads-up comes somewhere between 10 minutes and
+2 hours before a task. To get it 30 minutes before, let GitHub call the bot more often:
+`gh secret set CRON_SECRET` with the same value as in Vercel. The timer switches itself on. GitHub pauses
+scheduled jobs in a public repo after 60 days without commits, and then the bot falls back to hourly.
 
 ## Deploying
 

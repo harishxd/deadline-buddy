@@ -21,20 +21,26 @@ WORDS = [
 ]
 
 
-def groq(audio, key):
+# For everyone else: words students say to a deadline bot.
+STUDENT_WORDS = ["assignment", "lab record", "viva", "internals", "module test", "semester exam", "question bank",
+                 "submission", "hackathon", "presentation", "PPT", "DSA", "Python", "maths", "chemistry", "physics",
+                 "electronics", "birthday", "tomorrow", "Friday", "5 pm"]
+
+
+def groq(audio, key, words):
     r = requests.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers={"Authorization": f"Bearer {key}"},
         files={"file": ("voice.ogg", audio, "audio/ogg")},
         data={"model": "whisper-large-v3", "language": "en", "temperature": "0",
-              "prompt": "Notes about " + ", ".join(WORDS) + "."},
+              "prompt": "Notes about " + ", ".join(words) + "."},
         timeout=TIMEOUT,
     )
     r.raise_for_status()
     return r.json()["text"]
 
 
-def elevenlabs(audio, key):
+def elevenlabs(audio, key, words):
     r = requests.post(
         "https://api.elevenlabs.io/v1/speech-to-text",
         headers={"xi-api-key": key},
@@ -46,10 +52,10 @@ def elevenlabs(audio, key):
     return r.json()["text"]
 
 
-def deepgram(audio, key):
+def deepgram(audio, key, words):
     r = requests.post(
         "https://api.deepgram.com/v1/listen",
-        params={"model": "nova-3", "language": "en", "smart_format": "true", "keyterm": WORDS},
+        params={"model": "nova-3", "language": "en", "smart_format": "true", "keyterm": words},
         headers={"Authorization": f"Token {key}", "Content-Type": "audio/ogg"},
         data=audio,
         timeout=TIMEOUT,
@@ -70,14 +76,14 @@ class NoProvider(Exception):
     """No keys are set, or every provider failed."""
 
 
-def transcribe(audio):
+def transcribe(audio, words=WORDS):
     """Return (text, provider_name). text is "" if nobody spoke."""
     for name, env, fn in PROVIDERS:
         key = (os.getenv(env) or "").strip()
         if not key:
             continue
         try:
-            text = " ".join(fn(audio, key).split())
+            text = " ".join(fn(audio, key, words).split())
             # Silence can come back as just "." and that isn't an idea.
             return (text if any(c.isalnum() for c in text) else ""), name
         except Exception as e:
