@@ -189,6 +189,26 @@ PATTERNS = [(re.compile(p, re.IGNORECASE), fn) for p, fn in PATTERNS]
 LEFTOVER = re.compile(r"(?:\b(?:on|by|before|due|till|until|for|at)(?:\s+the)?|@)\s*$", re.IGNORECASE)
 
 
+# "tomorrow night": the day part belongs to the date, not to the task.
+DAY_PART = re.compile(r"\s+(?:early\s+)?(?:morning|afternoon|evening|night)\b", re.IGNORECASE)
+
+# "3-4 jan", "5th to 12th jan", "from 5 jan to 12 jan"
+RANGE = re.compile(r"\b(?:from\s+)?(?P<d1>\d{1,2})(?:st|nd|rd|th)?(?:\s*(?P<m1>" + _either(MONTHS) + r"))?\s*(?:-|\u2013|to|till|until)\s*"
+                   r"(?P<d2>\d{1,2})(?:st|nd|rd|th)?\s*(?P<m2>" + _either(MONTHS) + r")(?![a-z])", re.IGNORECASE)
+
+
+def split_range(text):
+    """Something that lasts several days is due on its FIRST day; the last day stays in the name.
+    "hackathon 3-4 jan" -> ("hackathon 3 jan", " (till 4 Jan)")"""
+    m = RANGE.search(text)
+    if not m or not (1 <= int(m["d1"]) <= 31 and 1 <= int(m["d2"]) <= 31):
+        return text, ""
+    if not m["m1"] and int(m["d1"]) >= int(m["d2"]):
+        return text, ""
+    first = f"{m['d1']} {m['m1'] or m['m2']}"
+    return text[:m.start()] + first + text[m.end():], f" (till {int(m['d2'])} {m['m2'][:3].capitalize()})"
+
+
 def extract_date(text, today):
     """Return (task_text_without_the_date, due_date_or_None)."""
     found = []  # (start, end, date)
@@ -205,6 +225,9 @@ def extract_date(text, today):
     # Deadlines are usually said last, so take the date that ends last.
     # If two end at the same spot, take the longer one ("day after tomorrow").
     start, end, due = max(found, key=lambda f: (f[1], -f[0]))
+    day_part = DAY_PART.match(text, end)
+    if day_part:
+        end = day_part.end()
 
     before = text[:start]
     while LEFTOVER.search(before):
@@ -220,6 +243,28 @@ TIME_AMPM = re.compile(r"(?:\b(?:at|by|before|till|until)\s+)?\b(?P<h>\d{1,2})(?
 TIME_24 = re.compile(r"(?:\b(?:at|by|before|till|until)\s+)?\b(?P<h>\d{1,2}):(?P<m>\d{2})(?![\d:])", re.IGNORECASE)
 # ... "at noon", "midnight"
 TIME_WORD = re.compile(r"(?:\b(?:at|by|before|till|until)\s+)?\b(?P<word>noon|midnight)\b", re.IGNORECASE)
+
+
+# "meeting at 5": only after "at", and only if the sentence ends there or a day follows.
+TIME_BARE = re.compile(r"\bat\s+(?P<h>\d{1,2})(?=\s*(?:$|[,.!?]|(?:on|today|tonight|tomorrow|tmrw|tmr|this|next|coming|"
+                       + _either(w for w in WEEKDAYS if len(w) > 3) + r")\b))", re.IGNORECASE)
+
+
+def extract_bare_time(text, now):
+    """Guess am or pm: 1-6 is afternoon, 7-11 is morning, unless they said night/evening or that
+    morning time has already passed today. The reply shows the time, so a wrong guess is easy to see."""
+    m = TIME_BARE.search(text)
+    if not m or not 1 <= int(m["h"]) <= 12:
+        return text, None
+    hour = int(m["h"])
+    rest = text[:m.start()] + " " + text[m.end():]
+    if hour == 12:
+        return rest, time(12, 0)
+    late = re.search(r"\b(?:tonight|night|evening)\b", rest, re.IGNORECASE)
+    _, due = extract_date(rest, now.date())
+    passed = due in (None, now.date()) and hour <= now.hour < hour + 12
+    morning = re.search(r"\bmorning\b", rest, re.IGNORECASE)
+    return rest, time(hour if morning or not (hour <= 6 or late or passed) else hour + 12, 0)
 
 
 def _to_time(m):
@@ -297,8 +342,12 @@ def extract_when(text, now):
     if soon:
         return strip_filler(clean(text)), soon.date(), soon.time()
     text, due_time = extract_time(text)
+    if due_time is None:
+        text, due_time = extract_bare_time(text, now)
+    text, till = split_range(text)
     task, due = extract_date(text, now.date())
-    return strip_filler(task), due, due_time
+    task = strip_filler(task)
+    return task + till if task else task, due, due_time
 
 
 def day_for_time(due_time, now):

@@ -31,6 +31,18 @@ def test_typos_and_filler():
         ("check oven in 30 mins", ("check oven", TODAY, time(14, 30))),
         ("sleep in 11 hours", ("sleep", date(2026, 10, 22), time(1, 0))),
         ("renew pass in 2 months", ("renew pass", date(2026, 12, 21), None)),
+        ("submit record by tmrw night", ("submit record", date(2026, 10, 22), None)),
+        ("night study plan", ("night study plan", None, None)),
+        ("meeting at 5", ("meeting", None, time(17, 0))),
+        ("review monday at 11", ("review", date(2026, 10, 26), time(11, 0))),
+        ("dinner at 8 tomorrow night", ("dinner", date(2026, 10, 22), time(20, 0))),
+        ("call at 11 today", ("call", TODAY, time(23, 0))),  # 11 AM has passed
+        ("run at 6 tomorrow morning", ("run", date(2026, 10, 22), time(6, 0))),
+        ("meet at 5 star hotel", ("meet at 5 star hotel", None, None)),
+        ("hackathon 3-4 jan", ("hackathon (till 4 Jan)", date(2027, 1, 3), None)),
+        ("exam from 5 jan to 12 jan", ("exam (till 12 Jan)", date(2027, 1, 5), None)),
+        ("fest 30 dec to 2 jan", ("fest (till 2 Jan)", date(2026, 12, 30), None)),
+        ("pages 10-12 friday", ("pages 10-12", date(2026, 10, 23), None)),
         ("I have", ("I have", None, None)),
     ], lambda t: extract_when(t, NOW))
 
@@ -51,6 +63,7 @@ def test_find_repeat():
         ("haircut every 3 weeks", ("haircut", "every:21")),
         ("backup every other day", ("backup", "every:2")),
         ("pay rent every 5th", ("pay rent", "monthly:5")),
+        ("pay mess bill every month on 10", ("pay mess bill", "monthly:10")),
         ("pay rent every month on the 5th", ("pay rent", "monthly:5")),
         ("recharge every month", ("recharge", "month")),
         ("weekly report friday", ("weekly report friday", None)),

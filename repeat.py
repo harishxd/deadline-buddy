@@ -19,7 +19,7 @@ WEEKDAY = r"(?:" + _either(WEEKDAYS) + r")s?"
 EVERY_WEEKDAYS = re.compile(r"\b(?:every|each)\s+(" + WEEKDAY + r"(?:\s*(?:,|&|and|\s)\s*" + WEEKDAY + r")*)\b", re.I)
 EVERY_WORKDAY = re.compile(r"\b(?:every|each)\s+(?:week\s*day|working\s+day)\b", re.I)
 EVERY_N = re.compile(r"\bevery\s+(?P<n>\d{1,2}|other|" + _either(NUMBER_WORDS) + r")\s+(?P<unit>days?|weeks?)\b", re.I)
-EVERY_DATE = re.compile(r"\b(?:every|each)\s+(?:month\s+(?:on\s+)?(?:the\s+)?)?(?P<day>\d{1,2})(?:st|nd|rd|th)(?:\s+of\s+(?:every|each|the)\s+month)?\b", re.I)
+EVERY_DATE = re.compile(r"\b(?:every|each)\s+(?:month\s+on\s+(?:the\s+)?(?P<plain>\d{1,2})(?!\d|st|nd|rd|th)|(?:month\s+(?:on\s+)?(?:the\s+)?)?(?P<day>\d{1,2})(?:st|nd|rd|th))(?:\s+of\s+(?:every|each|the)\s+month)?\b", re.I)
 # "daily" and friends only count as the last word, so "weekly report friday" stays a normal task.
 EVERY_UNIT = re.compile(r"\b(?:(?:every|each)\s*(?P<unit>day|week|month|year)\b|(?P<ly>daily|weekly|monthly|yearly)\s*[.!]?$)", re.I)
 
@@ -52,8 +52,8 @@ def find_repeat(text):
             n *= 7 if m["unit"].lower().startswith("week") else 1
             return text[:m.start()] + " " + text[m.end():], f"every:{n}"
     m = EVERY_DATE.search(text)
-    if m and 1 <= int(m["day"]) <= 31:
-        return text[:m.start()] + " " + text[m.end():], f"monthly:{int(m['day'])}"
+    if m and 1 <= int(m["day"] or m["plain"]) <= 31:
+        return text[:m.start()] + " " + text[m.end():], f"monthly:{int(m['day'] or m['plain'])}"
     m = EVERY_UNIT.search(text)
     if m:
         unit = m["unit"] or {"daily": "day", "weekly": "week", "monthly": "month", "yearly": "year"}[m["ly"].lower()]
