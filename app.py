@@ -5,7 +5,6 @@ import secrets
 import traceback
 import requests
 import psycopg
-import dateparser
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -82,7 +81,8 @@ HELP_TEXT = (
     "❓ Ask me\n"
     "what's due this week?\n"
     "when is chem test?\n"
-    "birthdays\n\n"
+    "birthdays\n"
+    "what did I finish?\n\n"
     "✅ Finish something\n"
     "Tap it in 📋 My tasks, or type: done chem record\n\n"
     "🔔 /reminders – when I message you\n"
@@ -138,6 +138,50 @@ def call_telegram(method, **params):
 
 
 _db_ready = False
+# Change this when you add a table or column below, or it won't be created.
+SCHEMA = "schema_2026_12_26"
+
+
+def schema_is_current(cur):
+    cur.execute("SELECT to_regclass('bot_state')")
+    if cur.fetchone()[0] is None:
+        return False
+    cur.execute("SELECT 1 FROM bot_state WHERE key = %s", (SCHEMA,))
+    return cur.fetchone() is not None
+
+
+def create_tables(cur):
+    # Every statement is "IF NOT EXISTS", so running it again is harmless
+    # and never touches existing rows.
+    cur.execute("CREATE TABLE IF NOT EXISTS tasks (id SERIAL PRIMARY KEY, chat_id BIGINT, task TEXT)")
+    cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due DATE")
+    cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due_time TIME")
+    cur.execute("CREATE INDEX IF NOT EXISTS tasks_chat_id_idx ON tasks (chat_id)")
+    cur.execute("CREATE TABLE IF NOT EXISTS users (chat_id BIGINT PRIMARY KEY, first_name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS cal_token TEXT")
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_cal_token_idx ON users (cal_token)")
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS editing_task_id INTEGER")
+    # Google sync (owner only): which event belongs to which task, and the saved sign-in.
+    cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS gcal_event_id TEXT")
+    cur.execute("CREATE TABLE IF NOT EXISTS google_accounts (chat_id BIGINT PRIMARY KEY, "
+                "refresh_token TEXT, access_token TEXT, access_expires TIMESTAMPTZ, calendar_id TEXT, "
+                "sync_token TEXT, oauth_state TEXT, oauth_state_at TIMESTAMPTZ)")
+    # Finished tasks keep their row (done_at is set), so a wrong tap can be undone.
+    cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS done_at TIMESTAMPTZ")
+    cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now()")
+    cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS repeat TEXT")  # see repeat.py
+    cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS alerted_for TIMESTAMP")  # the start time we already pinged about
+    cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS share_token TEXT")
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_share_token_idx ON tasks (share_token)")
+    # Reminder settings. morning_hour NULL = no morning message.
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS morning_hour SMALLINT DEFAULT 5")
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_morning DATE")
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts BOOLEAN NOT NULL DEFAULT true")
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_day DATE")
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_count INTEGER NOT NULL DEFAULT 0")
+    cur.execute("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, at TIMESTAMPTZ NOT NULL)")
+    ideas.create_table(cur)
+    cur.execute("INSERT INTO bot_state VALUES (%s, now()) ON CONFLICT DO NOTHING", (SCHEMA,))
 
 
 def connect():
@@ -147,36 +191,8 @@ def connect():
     if not _db_ready:
         try:
             cur = conn.cursor()
-            # Every statement is "IF NOT EXISTS", so running it again is harmless
-            # and never touches existing rows.
-            cur.execute("CREATE TABLE IF NOT EXISTS tasks (id SERIAL PRIMARY KEY, chat_id BIGINT, task TEXT)")
-            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due DATE")
-            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due_time TIME")
-            cur.execute("CREATE INDEX IF NOT EXISTS tasks_chat_id_idx ON tasks (chat_id)")
-            cur.execute("CREATE TABLE IF NOT EXISTS users (chat_id BIGINT PRIMARY KEY, first_name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())")
-            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS cal_token TEXT")
-            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_cal_token_idx ON users (cal_token)")
-            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS editing_task_id INTEGER")
-            # Google sync (owner only): which event belongs to which task, and the saved sign-in.
-            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS gcal_event_id TEXT")
-            cur.execute("CREATE TABLE IF NOT EXISTS google_accounts (chat_id BIGINT PRIMARY KEY, "
-                        "refresh_token TEXT, access_token TEXT, access_expires TIMESTAMPTZ, calendar_id TEXT, "
-                        "sync_token TEXT, oauth_state TEXT, oauth_state_at TIMESTAMPTZ)")
-            # Finished tasks keep their row (done_at is set), so a wrong tap can be undone.
-            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS done_at TIMESTAMPTZ")
-            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now()")
-            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS repeat TEXT")  # see repeat.py
-            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS alerted_for TIMESTAMP")  # the start time we already pinged about
-            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS share_token TEXT")
-            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_share_token_idx ON tasks (share_token)")
-            # Reminder settings. morning_hour NULL = no morning message.
-            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS morning_hour SMALLINT DEFAULT 5")
-            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_morning DATE")
-            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts BOOLEAN NOT NULL DEFAULT true")
-            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_day DATE")
-            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_count INTEGER NOT NULL DEFAULT 0")
-            cur.execute("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, at TIMESTAMPTZ NOT NULL)")
-            ideas.create_table(cur)
+            if not schema_is_current(cur):
+                create_tables(cur)
             conn.commit()
         except Exception:
             conn.close()
@@ -302,7 +318,9 @@ def parse_task(text, now):
         task = clean(task)
         _, due, due_time = extract_when(date_text, now)
         if due is None and due_time is None and date_text.strip():
-            # Our patterns didn't know it. Let dateparser have a go.
+            # Our patterns didn't know it. Let dateparser have a go. (Imported here because it's
+            # slow to load and almost never needed, and it would delay the first reply.)
+            import dateparser
             parsed = dateparser.parse(date_text, settings={"PREFER_DATES_FROM": "future", "DATE_ORDER": "DMY", "RELATIVE_BASE": now})
             if parsed is None:
                 return "I couldn't understand that date 🤔 Try: physics test 25 oct"
@@ -580,6 +598,11 @@ def list_view(cur, chat_id, undo=None):
 def answer(cur, chat_id, question):
     """Reply to "what's due this week?" or "when is chem test?". None = nothing found by a search."""
     numbered = list(enumerate(open_tasks(cur, chat_id)[0], start=1))
+    if question[0] == "finished":
+        cur.execute("SELECT task, done_at FROM tasks WHERE chat_id = %s AND done_at > now() - interval '7 days' "
+                    "ORDER BY done_at DESC LIMIT 40", (chat_id,))
+        done = [f"• {task} · {nice_date(at.astimezone(ZoneInfo('Asia/Kolkata')).date())}" for task, at in cur.fetchall()]
+        return fit([f"✅ Finished in the last 7 days: {len(done)}", ""] + done) if done else "Nothing finished in the last 7 days yet 🙂"
     if question[0] == "search":
         words = [w for w in re.findall(r"\w+", re.sub(r"['\u2019]s\b", "", question[1].lower())) if len(w) > 1]
         found = [(n, r) for n, r in numbered if words and all(w in r[1].lower() for w in words)]
@@ -679,6 +702,11 @@ def reminder_again(cur, chat_id, undo=None):
 def morning_extras(cur, chat_id, today):
     """Extra lines: tests coming up in 3 or 7 days, and on Sundays the tasks that have no date."""
     lines = []
+    if today.weekday() == 0:
+        cur.execute("SELECT count(*) FROM tasks WHERE chat_id = %s AND done_at > now() - interval '7 days'", (chat_id,))
+        finished = cur.fetchone()[0]
+        if finished > 1:
+            lines.append(f"💪 You finished {finished} things last week.")
     cur.execute("SELECT task, due FROM tasks WHERE chat_id = %s AND done_at IS NULL AND due IN (%s, %s) ORDER BY due, id",
                 (chat_id, today + timedelta(days=3), today + timedelta(days=7)))
     lines += [f"📚 In {(due - today).days} days: {task}" for task, due in cur.fetchall()

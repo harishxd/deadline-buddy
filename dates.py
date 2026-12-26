@@ -50,7 +50,7 @@ def fix_typos(text):
     """"arpil 9th" -> "april 9th", "wendesday" -> "wednesday"."""
     def fix(m):
         word = m[0].lower()
-        if len(word) < 4 or word in MONTHS or word in WEEKDAYS or word in LONG_NAMES or word == "tody":
+        if len(word) < 4 or word in MONTHS or word in WEEKDAYS or word in LONG_NAMES or word in ("frida", "mach", "toady"):
             return m[0]
         for name in LONG_NAMES:
             # Same first letter keeps this careful ("unday" could be anything).

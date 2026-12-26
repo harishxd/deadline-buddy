@@ -17,13 +17,19 @@ SMALL_WORDS = {"are", "the", "due", "for", "on", "i", "have", "me", "all", "task
                "pending", "left", "coming", "up", "upcoming", "many", "there", "to", "in", "of", "work", "a", "got"}
 VOCABULARY = STARTERS | WHEN_WORDS | SMALL_WORDS | KINDS["birthday"] | KINDS["exam"]
 
-EXAM = re.compile(r"\b(?:tests?|exams?|internals?|viva|quiz|midterms?|semester|sem|ia\s?-?\d|cie|see|hackathon|presentation|ppt)\b", re.I)
+EXAM = re.compile(r"\b(?:tests?|exams?|internals?|viva|quiz|midterms?|semester|sem|ia\s?-?\d|cie|hackathon|presentation|ppt)\b", re.I)
 SEARCH = re.compile(r"^(?:when['\u2019]?s|when\s+(?:is|are|was)|find|search(?:\s+for)?)\s+(?:the\s+|my\s+|our\s+)?(.+?)[\s?.!]*$", re.I)
 
 
+FINISHED = re.compile(r"^(?:what\s+(?:all\s+)?(?:did\s+i|have\s+i|i)\s+)?(?:finish|finished|complete|completed|done)(?:\s+tasks?)?"
+                      r"(?:\s+(?:this|last)\s+week|\s+today)?[\s?.!]*$", re.I)
+
+
 def find_question(text, today):
-    """Returns None (not a question), ("search", words), or ("range", first_day, last_day, title, kind).
+    """Returns None (not a question), ("finished",), ("search", words), or ("range", first_day, last_day, title, kind).
     first_day None means "everything", kind is "birthday", "exam" or None."""
+    if FINISHED.match(text.strip()):
+        return ("finished",)
     m = SEARCH.match(text.strip())
     if m and "\n" not in text and (text.lower().startswith("when") or len(m[1].split()) <= 4):
         return ("search", m[1])

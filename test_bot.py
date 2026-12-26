@@ -152,6 +152,7 @@ def test_typing_done():
     assert "Which one" in say("done chem")["text"]
     assert "✅ Done: physics notes" in say("done with physics")["text"]
     assert "Saved" in say("completed form submission friday")["text"]
+    assert "physics notes" in say("what did I finish?")["text"]
 
 
 def test_card_share_and_copy():

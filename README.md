@@ -15,7 +15,8 @@ You only ever type to it. There is nothing to sign up for or connect.
 - **Repeats.** `gym every mon wed fri`, `pay rent every 5th`, `haircut every 3 weeks`. Finishing one
   moves it to its next date. **Birthdays** repeat every year on their own, and ones more than a
   month away stay out of the main list.
-- **Ask it.** `what's due this week?`, `any tests next week?`, `when is chem test?`, `birthdays`.
+- **Ask it.** `what's due this week?`, `any tests next week?`, `when is chem test?`, `birthdays`,
+  `what did I finish?`.
 - **Finish it.** Tap ✅, or type `done chem record`. Every finish and save has ↩️ Undo.
 - **A tidy list.** 📋 My tasks is grouped (overdue, today, tomorrow, next 7 days, later). Tap a number to
   open a task: ✅ Done, ✏️ Edit, ➡️ Tomorrow, 📤 Share, 🗑 Delete.
