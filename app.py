@@ -103,13 +103,30 @@ def safe(text):
     return text
 
 
+# Keeps the connection to Telegram open between messages, because opening one takes about a second.
+telegram = requests.Session()
+
+
 def tg(method, **params):
     """Call one Telegram Bot API method. Never raises, never logs the token."""
     if DRY_RUN:
         g.setdefault("sent", []).append({"method": method, **params})
         return None
+    if request.path == "/webhook" and method in ("sendMessage", "editMessageText"):
+        # Telegram accepts one call as the *answer* to its webhook request. That's much faster than
+        # calling it ourselves. Only the last message can go that way, so an earlier one is sent now.
+        earlier, g.answer = g.get("answer"), {"method": method, **params}
+        return call_telegram(**earlier) if earlier else None
+    return call_telegram(method, **params)
+
+
+def call_telegram(method, **params):
     try:
-        r = requests.post(URL + method, json=params, timeout=10)
+        try:
+            r = telegram.post(URL + method, json=params, timeout=10)
+        except requests.exceptions.ConnectionError:
+            # The connection we kept open was closed while we slept. Try once more with a new one.
+            r = telegram.post(URL + method, json=params, timeout=10)
         if not r.ok:
             # "description" is Telegram's error text. It never contains the token.
             print("Telegram", method, "failed:", r.status_code, r.json().get("description"))
@@ -1270,7 +1287,7 @@ def webhook():
 
     if DRY_RUN:
         return jsonify(g.get("sent", []))
-    return "ok"
+    return jsonify(g.answer) if g.get("answer") else "ok"
 
 
 def small_page(title, text, status=200):

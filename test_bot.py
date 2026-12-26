@@ -181,6 +181,25 @@ def test_group():
     assert sql("SELECT first_name FROM users") == [("CSE A",)]
 
 
+def test_reply_travels_in_the_webhook_answer(monkeypatch):
+    """Without DRY_RUN: the last message is returned to Telegram, everything before it is sent normally."""
+    sent = []
+
+    class Ok:
+        ok = True
+    monkeypatch.setattr(bot, "DRY_RUN", False)
+    monkeypatch.setattr(bot.telegram, "post", lambda url, json, timeout: sent.append((url.split("/")[-1], json)) or Ok())
+
+    def hook(update):
+        return client.post("/webhook", json=update, headers={"X-Telegram-Bot-Api-Secret-Token": "hook"})
+    chat = {"id": 5, "type": "private"}
+    r = hook({"message": {"message_id": 1, "text": "chem record friday", "chat": chat, "from": {"id": 5}}}).get_json()
+    assert r["method"] == "sendMessage" and "Saved" in r["text"] and not sent
+    r = hook({"callback_query": {"id": "x", "data": "back:0", "from": {"id": 5}, "message": {"message_id": 1, "chat": chat}}}).get_json()
+    assert r["method"] == "editMessageText" and [m for m, _ in sent] == ["answerCallbackQuery"]
+    assert hook({"poll": {}}).data == b"ok"
+
+
 def test_photo_messages():
     chat = {"id": 5, "type": "private"}
     r = post({"message": {"message_id": 1, "photo": [{}], "caption": "assignment 2 friday", "chat": chat, "from": {"id": 5}}})
