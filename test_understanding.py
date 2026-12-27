@@ -137,3 +137,10 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             test()
             print(name, "passed ✅")
+
+
+def test_a_date_at_the_end():
+    now = datetime(2026, 12, 27, 10)
+    assert extract_when("robotics expo 31st", now)[:2] == ("robotics expo", date(2026, 12, 31))
+    assert extract_when("snooze chem to 31st", now)[:2] == ("snooze chem", date(2026, 12, 31))
+    assert extract_when("2nd assignment", now)[1] is None

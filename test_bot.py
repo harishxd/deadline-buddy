@@ -97,7 +97,7 @@ def test_add_finish_and_undo():
 def test_nobody_can_touch_others_tasks():
     say("secret plan tomorrow")
     task_id = sql("SELECT id FROM tasks")[0][0]
-    for action in ("done", "undo", "del", "edit", "open", "tmrw", "adone", "atmrw", "rdone", "rtmrw"):
+    for action in ("done", "undo", "del", "delyes", "snz", "edit", "open", "tmrw", "adone", "atmrw", "rdone", "rtmrw"):
         assert "secret" not in str(tap(f"{action}:{task_id}", who=6))
     tap(f"undone:{task_id}:20200101", who=6)
     assert sql("SELECT task, due::text, done_at FROM tasks") == [("secret plan", "2026-12-28", None)]
@@ -110,7 +110,7 @@ def test_repeating_task_moves_on():
     assert "4 Jan" in nice(text)
     tap(button(call, "Undo")["callback_data"])
     assert sql("SELECT due::text FROM tasks") == [("2026-12-28",)]
-    say(f"/edit 1")
+    say("/edit 1")
     assert "🔁" not in say("no repeat")["text"]
     assert sql("SELECT repeat, due::text FROM tasks") == [(None, "2026-12-28")]
 
@@ -119,20 +119,97 @@ def nice(text):
     return re.sub(r"\b0(\d)", r"\1", text)
 
 
-def test_birthdays_stay_out_of_the_way():
-    for line in ("Riya bday 12 march", "Kiran Bday 14 august", "Sam P Bday Arpil 9th", "Ravi bday 2 jan", "lab record tomorrow"):
-        say(line)
+def test_birthdays_are_never_in_the_task_list():
+    for line in ("Riya bday 12 march", "Kiran Bday 14 august", "Sam P Bday Arpil 9th", "Ravi bday tomorrow"):
+        assert "/birthdays" in say(line)["text"]
+    say("lab record tomorrow")
     assert sql("SELECT count(*) FROM tasks WHERE repeat LIKE 'yearly%%'")[0][0] == 4
-    r = say("📋 My tasks")
-    assert "Ravi" in r["text"] and "3 more birthdays" in r["text"] and "Kiran" not in r["text"]
-    _, text, _ = tap("bdays:0")
-    assert "Kiran" in text and "Sam P" in text and "lab record" not in text
+    for question in ("📋 My tasks", "what's due this week?", "tomorrow"):
+        r = say(question)
+        assert "1. lab record" in r["text"] and "bday" not in str(r).lower() and "🎂" not in r["text"]
+    r = say("/birthdays")
+    assert "Kiran" in r["text"] and "Sam P" in r["text"] and "lab record" not in r["text"]
     assert "Riya" in say("when is riya bday?")["text"]
-    # The numbers in every view mean the same task.
-    number = re.search(r"(\d+)\. Kiran", text)[1]
-    assert "Kiran" in say(f"/edit {number}")["text"]
+    # Editing, deleting and going back work from there, and there's no Done or Snooze.
+    kiran = sql("SELECT id FROM tasks WHERE task LIKE 'Kiran%%'")[0][0]
+    _, _, card = tap(f"open:{kiran}:b")
+    assert [b["text"] for b in buttons(card)] == ["✏️ Edit", "🗑 Delete", "⬅️ Back"]
+    tap(button(card, "Edit")["callback_data"])
     assert "15 Aug" in say("15 august")["text"]
-    assert sql("SELECT repeat FROM tasks WHERE task LIKE 'Kiran%%'") == [("yearly:8-15",)]
+    assert sql("SELECT repeat FROM tasks WHERE id = %s", kiran) == [("yearly:8-15",)]
+    assert "Birthdays" in tap(f"delyes:{kiran}:b")[1]
+    say("/doneall yes")
+    assert sql("SELECT count(*) FROM tasks")[0][0] == 3  # clearing the tasks keeps the birthdays
+
+
+def test_list_looks_like_1_2_3():
+    say("robotics expo 31 dec\nbuy pens\nlab record today")
+    r = say("📋 My tasks")
+    assert "1. lab record — 🔥 Today\n2. robotics expo — Thu, 31 Dec\n3. buy pens" in r["text"]
+    rows = r["reply_markup"]["inline_keyboard"]
+    assert [[b["text"] for b in row] for row in rows] == [
+        ["✅ 1. lab record", "✏️"], ["✅ 2. robotics expo", "✏️"], ["✅ 3. buy pens", "✏️"]]
+
+
+def test_snooze_from_everywhere():
+    say("lab record today\nchem viva 5 jan 10am")
+    lab = sql("SELECT id FROM tasks WHERE task = 'lab record'")[0][0]
+    _, _, card = tap(button(say("/list"), "✏️")["callback_data"])
+    _, text, menu = tap(button(card, "Snooze")["callback_data"])
+    assert "lab record" in text and [b["text"] for b in buttons(menu)] == [
+        "Tomorrow (Mon)", "In 3 days (Wed)", "Next week (Sun)", "⬅️ Back"]
+    popup, text, _ = tap(button(menu, "In 3 days")["callback_data"])
+    assert "Snoozed" in popup and "1. lab record — Wed, 30 Dec" in text
+    assert "2 Jan" in say("snooze lab record to 2 jan")["text"]
+    assert "Snooze: chem viva" in say("/snooze 2")["text"]
+    assert "Snooze: chem viva" in say("snooze viva")["text"]
+    assert "couldn't find" in say("snooze unknown thing")["text"]
+    assert sql("SELECT count(*) FROM tasks")[0][0] == 2
+    assert "28 Dec" in tap(f"atmrw:{lab}")[1]  # a button on an old message
+    assert "Good morning" in tap(f"rtmrw:{lab}")[1]
+
+
+def test_delete_asks_first():
+    say("lab record today")
+    lab = sql("SELECT id FROM tasks")[0][0]
+    _, text, ask = tap(f"del:{lab}:0")
+    assert "Delete this?" in text and sql("SELECT count(*) FROM tasks")[0][0] == 1
+    assert "lab record" in tap(button(ask, "No")["callback_data"])[1]
+    assert "Nothing left" in tap(button(ask, "Yes")["callback_data"])[1]
+    assert sql("SELECT count(*) FROM tasks")[0][0] == 0
+
+
+def test_help_explains_every_feature():
+    r = say("❓ Help")
+    assert r["parse_mode"] == "HTML" and say("help?")["text"] == r["text"]
+    pages = [tap(b["callback_data"]) for b in buttons(r)]
+    everything = r["text"] + "".join(text for _, text, _ in pages)
+    assert len(pages) == len(bot.HELP_PAGES)
+    for word in ("Snooze", "/reminders", "/calendar", "/birthdays", "/deleteme", "/doneall", "Undo", "Share", "every monday",
+                 "Voice", "what did I finish", "what's due this week", "group", "no repeat"):
+        assert word in everything, word
+    assert "{" not in everything and "/connect" not in everything and "Obsidian" not in everything
+    for _, text, call in pages:
+        assert call["parse_mode"] == "HTML"
+        assert text.count("<b>") == text.count("</b>") and text.count("<i>") == text.count("</i>")
+        assert "What I can do" in tap(button(call, "All help")["callback_data"])[1]
+    assert "/connect" in tap(f"help:{len(pages)}", who=1)[1]
+    assert sql("SELECT count(*) FROM tasks")[0][0] == 0
+
+
+def test_spending_notes_have_no_deadline():
+    for note in ("Yesterday 40 for tea, today morning 90 bus and evening 60 snacks", "spent 90 on bus today"):
+        say(note)
+        assert sql("SELECT task, due FROM tasks ORDER BY id DESC LIMIT 1") == [(note, None)]
+    assert "28 Dec" in say("fees to be paid tomorrow")["text"]
+
+
+def test_keep_as_it_is():
+    say("lab record friday")
+    lab = sql("SELECT id FROM tasks")[0][0]
+    _, _, call = tap(f"edit:{lab}")
+    assert "nothing changed" in tap(button(call, "Keep")["callback_data"])[1]
+    assert "Saved" in say("buy pens")["text"]
 
 
 def test_questions_do_not_become_tasks():
@@ -166,8 +243,8 @@ def test_card_share_and_copy():
     assert "your own" in say(f"/start s_{token}")["text"]
     assert "isn't there" in say("/start s_wrong", who=9)["text"]
     assert sql("SELECT chat_id, due_time::text FROM tasks ORDER BY id") == [(5, "10:00:00"), (9, "10:00:00")]
-    assert "➡️" in tap(f"tmrw:{task_id}")[0]
-    assert "Deleted" in tap(f"del:{task_id}")[0]
+    assert "Snoozed" in tap(f"tmrw:{task_id}")[0]
+    assert "Deleted" in tap(f"delyes:{task_id}:0")[0]
 
 
 def test_group():
@@ -178,7 +255,7 @@ def test_group():
     assert "Saved" in r["text"] and "keyboard" not in r["reply_markup"]
     assert "Saved" in say("@techieharish_bot viva monday", chat=group)["text"]
     assert "lab record" in say("/list", chat=group)["text"]
-    assert "reply_markup" not in say("/help", chat=group)
+    assert "keyboard" not in say("/help", chat=group)["reply_markup"]
     assert sql("SELECT first_name FROM users") == [("CSE A",)]
 
 
@@ -230,7 +307,7 @@ def test_morning():
     day = NOW.replace(hour=5, minute=50) + timedelta(days=1)
     sent = cron(day)
     assert [c["chat_id"] for c in sent] == [5]
-    assert "🔥 Today: submit form" in sent[0]["text"] and "In 3 days: maths exam" in sent[0]["text"]
+    assert "1. submit form — 🔥 Today" in sent[0]["text"] and "In 3 days: maths exam" in sent[0]["text"]
     assert cron(day + timedelta(hours=1)) == []  # only once a day
     task_id = sql("SELECT id FROM tasks WHERE task = 'submit form'")[0][0]
     _, text, call = tap(f"rdone:{task_id}")
@@ -242,11 +319,11 @@ def test_morning():
 def test_morning_hour_can_change():
     say("submit form 28 dec")
     say("/reminders")
-    assert "8 AM" in tap("morn:8")[1]
+    assert "8:00 AM" in tap("morn:8")[1]
     day = NOW + timedelta(days=1)
     assert cron(day.replace(hour=5)) == []
     assert len(cron(day.replace(hour=8))) == 1
-    assert "off" in tap("morn:0")[1]
+    assert "OFF" in tap("morn:0")[1]
     assert cron((day + timedelta(days=1)).replace(hour=8)) == []
 
 
@@ -278,12 +355,20 @@ def test_every_timed_task_gets_exactly_one_hourly_heads_up():
 def test_exact_heads_up_and_snooze():
     say("call mom 5pm")
     assert cron(NOW, exact=True) == []
-    assert cron(NOW.replace(hour=15)) == []  # the hourly run leaves it to the exact timer...
     sent = cron(NOW.replace(hour=16, minute=30), exact=True)
     assert "5:00 PM (in 30 min): call mom" in sent[0]["text"]
     assert cron(NOW.replace(hour=16, minute=45), exact=True) == []
-    assert "Moved" in tap(button(sent[0], "Tomorrow")["callback_data"])[1]
+    _, _, menu = tap(button(sent[0], "Snooze")["callback_data"])
+    assert "😴 Snoozed: call mom\n📅 Mon, 28 Dec, 5:00 PM" in tap(button(menu, "Tomorrow")["callback_data"])[1]
     assert len(cron(NOW.replace(hour=16, minute=30) + timedelta(days=1), exact=True)) == 1
+
+
+def test_hourly_run_does_not_wait_for_the_exact_timer():
+    """GitHub skips its timer for hours at a time. A heads-up must still come."""
+    say("call mom 5pm")
+    assert cron(NOW, exact=True) == []
+    assert "call mom" in cron(NOW.replace(hour=15, minute=35))[0]["text"]
+    assert cron(NOW.replace(hour=16, minute=30), exact=True) == []  # and only once
 
 
 def test_heads_up_can_be_turned_off():
@@ -318,7 +403,11 @@ def test_long_list_fits():
     for start in range(0, 100, 20):
         say("\n".join(f"task number {i} with quite a long name to fill the message {i}" for i in range(start, start + 20)))
     r = say("/list")
-    assert len(buttons(r)) <= 100
+    assert "(1–10 of 100)" in r["text"] and len(buttons(r)) == 21
+    _, text, second = tap(button(r, "Next")["callback_data"])
+    assert "11. task number 10" in text and button(second, "Previous")
+    _, text, _ = tap(button(second, "✅ 11.")["callback_data"])
+    assert "(11–20 of 99)" in text  # stays on the same page
 
 
 def test_owner_google_sync(monkeypatch):

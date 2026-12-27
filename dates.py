@@ -170,7 +170,9 @@ PATTERNS = [
     # 25-10-2026 or 25.10.26 (only with a year, so "pages 10-12" or "5.2" stay normal)
     (r"\b(?P<day>\d{1,2})([-.])(?P<mon>\d{1,2})\2(?P<year>\d{4}|\d{2})(?![\d.-])", _day_month),
     # by the 30th, on 5th
-    (r"\b(?:on|by|before|till|until)\s+(?:the\s+)?(?P<day>\d{1,2})(?:st|nd|rd|th)(?![a-z0-9])", _ordinal),
+    (r"\b(?:on|by|before|till|until|to)\s+(?:the\s+)?(?P<day>\d{1,2})(?:st|nd|rd|th)(?![a-z0-9])", _ordinal),
+    # "robotics expo 31st": only as the last word, so "2nd assignment" and "5th sem lab" stay names.
+    (r"(?<=[a-z]\s)(?P<day>\d{1,2})(?:st|nd|rd|th)\s*[.!]?$", _ordinal),
     (r"\b(?:today|tonight|tdy)\b", _today),
     (r"\b(?P<after>day\s+after\s+)?(?:tomorrow|tomorow|tommorow|tommorrow|tmrw|tmrow|tmr|2morrow|2moro)\b", _tomorrow),
     # in 3 days, after a week

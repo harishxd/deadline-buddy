@@ -13,13 +13,15 @@ You only ever type to it. There is nothing to sign up for or connect.
   like `chapter 5 notes` are left alone. Several lines = several tasks.
 - **Voice notes and photo captions** work too.
 - **Repeats.** `gym every mon wed fri`, `pay rent every 5th`, `haircut every 3 weeks`. Finishing one
-  moves it to its next date. **Birthdays** repeat every year on their own, and ones more than a
-  month away stay out of the main list.
-- **Ask it.** `what's due this week?`, `any tests next week?`, `when is chem test?`, `birthdays`,
+  moves it to its next date.
+- **Birthdays** stay out of the task list. They repeat every year, get one line on the day, and live in `/birthdays`.
+- **Ask it.** `what's due this week?`, `any tests next week?`, `when is chem test?`,
   `what did I finish?`.
 - **Finish it.** Tap ✅, or type `done chem record`. Every finish and save has ↩️ Undo.
-- **A tidy list.** 📋 My tasks is grouped (overdue, today, tomorrow, next 7 days, later). Tap a number to
-  open a task: ✅ Done, ✏️ Edit, ➡️ Tomorrow, 📤 Share, 🗑 Delete.
+- **A plain 1, 2, 3 list.** 📋 My tasks has one row per task: ✅ finishes it, ✏️ opens its menu
+  (Done, Snooze, Edit, Delete, Share). Ten tasks per page.
+- **Snooze.** 😴 moves a task to tomorrow, in 3 days or next week. Or type `snooze chem record to monday`.
+- **Help.** ❓ Help lists every feature, with a page of examples for each.
 - **Share a task.** 📤 sends a link; whoever opens it gets their own copy and their own reminders.
 - **Class groups.** Add the bot to a group and use `/add lab record friday` and `/list` there. The group
   gets one shared list. The bot ignores normal chat.
@@ -33,7 +35,7 @@ Owner only: two-way Google Calendar sync (`/connect`, `/sync`, `/disconnect`), a
 ideas that the owner's laptop collects into Obsidian. The sync uses the `calendar.app.created` scope, so the
 bot can't see any other calendar.
 
-Other commands: `/add`, `/list`, `/edit <n>`, `/done <n>`, `/doneall`, `/calendar reset`, `/cancel`, `/help`.
+Other commands: `/add`, `/list`, `/edit <n>`, `/done <n>`, `/snooze <n>`, `/birthdays`, `/doneall`, `/calendar reset`, `/cancel`, `/help`.
 
 ## How it works
 
@@ -103,9 +105,9 @@ TEST_DATABASE_URL=postgresql://... python -m pytest
 ## Precise heads-ups (optional)
 
 Vercel's free plan runs the bot about once an hour, so a heads-up comes somewhere between 10 minutes and
-2 hours before a task. To get it 30 minutes before, let GitHub call the bot more often:
-`gh secret set CRON_SECRET` with the same value as in Vercel. The timer switches itself on. GitHub pauses
-scheduled jobs in a public repo after 60 days without commits, and then the bot falls back to hourly.
+2 hours before a task. GitHub can call the bot in between, which catches tasks added after the last hourly
+run: `gh secret set CRON_SECRET` with the same value as in Vercel. GitHub often skips these runs for hours, so
+the hourly run never relies on them.
 
 ## Deploying
 

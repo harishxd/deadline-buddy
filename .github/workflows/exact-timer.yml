@@ -1,5 +1,5 @@
-# Makes heads-ups arrive 30 minutes before a task, instead of up to 2 hours before.
-# Vercel's free plan only runs us hourly, so GitHub calls the bot more often.
+# Extra calls between the hourly ones from Vercel, to catch tasks added since the last one.
+# GitHub often skips these for hours, so the bot never relies on them.
 # Does nothing until the CRON_SECRET secret exists:  gh secret set CRON_SECRET
 name: Exact timer
 on:
